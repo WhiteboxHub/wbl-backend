@@ -7,6 +7,7 @@ dynamic model fetching via provider APIs (GET /v1/models), and default model sel
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -88,6 +89,25 @@ class OpenAIProvider(BaseLLMProvider):
                 filtered.sort(reverse=True)
                 models = filtered if filtered else ["gpt-4o", "gpt-4o-mini", "o3-mini", "o1-mini"]
                 default_model = "gpt-4o" if "gpt-4o" in models else models[0]
+                # Check quota with a minimal 1-token call so exhausted keys are flagged inactive
+                try:
+                    with httpx.Client(timeout=10.0) as client:
+                        r_probe = client.post(
+                            "https://api.openai.com/v1/chat/completions",
+                            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                            json={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "1"}], "max_tokens": 1},
+                        )
+                    if r_probe.status_code == 429:
+                        probe_err = r_probe.text[:500]
+                        try:
+                            probe_err = r_probe.json().get("error", {}).get("message") or probe_err
+                        except Exception:
+                            pass
+                        lower_probe = str(probe_err).lower()
+                        if "insufficient_quota" in lower_probe or "quota" in lower_probe or "no credits" in lower_probe or "credit" in lower_probe:
+                            return "inactive", str(probe_err), models, default_model
+                except Exception:
+                    pass
                 return "active", "Key is active", models, default_model
 
             detail = r.text[:500]
@@ -269,27 +289,108 @@ class OpenRouterProvider(BaseLLMProvider):
     provider_id = "OpenRouter"
     display_name = "OpenRouter"
     key_prefixes = ["sk-or-v1-", "sk-or-"]
-    fallback_models = ["openai/gpt-4o", "anthropic/claude-3.5-sonnet", "google/gemini-2.0-flash-001", "deepseek/deepseek-r1"]
+    fallback_models = [
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "google/gemma-4-26b-a4b-it:free",
+    ]
+    free_models = [
+        m.strip()
+        for m in os.getenv("OPENROUTER_FREE_MODELS", "").split(",")
+        if m.strip()
+    ] or fallback_models
+
+    @staticmethod
+    def _base_url() -> str:
+        return os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
+
+    @staticmethod
+    def _env_free_models() -> List[str]:
+        raw = os.getenv("OPENROUTER_FREE_MODELS", "").strip()
+        if not raw:
+            return []
+        return [m.strip() for m in raw.split(",") if m.strip()]
 
     def validate_and_fetch_models(self, api_key: str) -> Tuple[ValidationStatus, str, List[str], Optional[str]]:
         key = api_key.strip()
-        fallback_models = ["openai/gpt-4o", "anthropic/claude-3.5-sonnet", "google/gemini-2.0-flash-001", "deepseek/deepseek-r1"]
+        base_url = self._base_url()
+        env_free = self._env_free_models()
+        fallback_models = env_free or list(self.fallback_models)
+        test_prompt = os.getenv("OPENROUTER_TEST_PROMPT", "hi")
+        try:
+            test_max_tokens = max(1, int(os.getenv("OPENROUTER_TEST_MAX_TOKENS", "1")))
+        except ValueError:
+            test_max_tokens = 1
+
         try:
             with httpx.Client(timeout=15.0) as client:
-                # OpenRouter /api/v1/models is public; MUST use /api/v1/auth/key to verify authentication
-                r_auth = client.get("https://openrouter.ai/api/v1/auth/key", headers={"Authorization": f"Bearer {key}"})
-            if r_auth.status_code == 200:
-                try:
-                    with httpx.Client(timeout=15.0) as client:
-                        r_models = client.get("https://openrouter.ai/api/v1/models")
-                    if r_models.status_code == 200:
-                        data = r_models.json().get("data", [])
-                        raw_ids = [m.get("id") for m in data if isinstance(m, dict) and m.get("id")]
-                        models = raw_ids[:30] if raw_ids else fallback_models
-                        return "active", "Key is active", models, models[0]
-                except Exception:
-                    pass
-                return "active", "Key is active", fallback_models, fallback_models[0]
+                # OpenRouter /models is public; MUST use /auth/key to verify authentication and quota
+                r_auth = client.get(f"{base_url}/auth/key", headers={"Authorization": f"Bearer {key}"})
+                if r_auth.status_code == 200:
+                    auth_data: Dict[str, Any] = {}
+                    try:
+                        auth_data = r_auth.json().get("data") or {}
+                    except Exception:
+                        auth_data = {}
+
+                    # Dynamically discover live models from OpenRouter catalog
+                    live_free: List[str] = []
+                    raw_ids: List[str] = []
+                    try:
+                        r_models = client.get(f"{base_url}/models")
+                        if r_models.status_code == 200:
+                            data = r_models.json().get("data", [])
+                            raw_ids = [m.get("id") for m in data if isinstance(m, dict) and m.get("id")]
+                            live_free = [m for m in raw_ids if m.endswith(":free")]
+                    except Exception:
+                        pass
+
+                    # Prefer env-configured free models; else use the two configured OpenRouter free models
+                    if env_free:
+                        target_free = env_free
+                    else:
+                        target_free = [m for m in fallback_models if not live_free or m in live_free] or fallback_models
+
+                    working_free: List[str] = []
+                    last_probe_err: Optional[str] = None
+                    for model_id in target_free:
+                        try:
+                            r_probe = client.post(
+                                f"{base_url}/chat/completions",
+                                headers={
+                                    "Authorization": f"Bearer {key}",
+                                    "Content-Type": "application/json",
+                                },
+                                json={
+                                    "model": model_id,
+                                    "messages": [{"role": "user", "content": test_prompt}],
+                                    "max_tokens": test_max_tokens,
+                                },
+                            )
+                            if r_probe.status_code == 200:
+                                working_free.append(model_id)
+                            else:
+                                last_probe_err = f"{model_id}: HTTP {r_probe.status_code}"
+                        except Exception as probe_exc:
+                            last_probe_err = f"{model_id}: {probe_exc!s}"
+
+                    ordered = list(dict.fromkeys(target_free + live_free[:10] + raw_ids[:20]))
+                    models = ordered if ordered else fallback_models
+                    default_model = working_free[0] if working_free else target_free[0]
+
+                    quota_parts: List[str] = []
+                    if auth_data.get("limit_remaining") is not None:
+                        quota_parts.append(f"remaining={auth_data['limit_remaining']}")
+                    if auth_data.get("is_free_tier") is not None:
+                        quota_parts.append("free-tier" if auth_data["is_free_tier"] else "paid-tier")
+                    quota_suffix = f" [{', '.join(quota_parts)}]" if quota_parts else ""
+
+                    if working_free:
+                        msg = f"Key is active (tested: {', '.join(working_free)}){quota_suffix}"
+                    elif last_probe_err:
+                        msg = f"Key is active (probe note: {last_probe_err}){quota_suffix}"
+                    else:
+                        msg = f"Key is active{quota_suffix}"
+                    return "active", msg, models, default_model
 
             detail = r_auth.text[:500]
             try:
