@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Security, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 from fapi.db.database import get_db
+from fapi.utils.permission_gate import block_guest_access
 from fapi.db.schemas import (
     InternalDocumentCreate,
     InternalDocumentUpdate,
@@ -19,7 +20,7 @@ from fapi.utils.internal_documents_utils import (
 )
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(block_guest_access)])
 
 security = HTTPBearer()
 

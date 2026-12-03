@@ -21,12 +21,17 @@ def combine_notes(experience: str, education: str, specialization: str, referby:
 def create_user_and_lead(db: Session, user: UserRegistration):
     uname = user.uname.lower().strip()
 
+    requested_role = (user.role or "guest").strip().lower()
+    if requested_role != "guest":
+        raise HTTPException(
+            status_code=400,
+            detail="Public registration creates Guest accounts only. Candidate or Employee access must be granted by an admin.",
+        )
+
     if db.query(AuthUserORM).filter_by(uname=uname).first():
         raise HTTPException(status_code=409, detail="User already exists. Please use a different email")
-    
-    if db.query(LeadORM).filter_by(email=uname).first():
-        raise HTTPException(status_code=400, detail="Lead already exists. Please use a different email.")
 
+    existing_lead = db.query(LeadORM).filter_by(email=uname).first()
 
     full_name = f"{user.firstname or ''} {user.lastname or ''}".strip()
 
@@ -36,7 +41,7 @@ def create_user_and_lead(db: Session, user: UserRegistration):
         uname=uname,
         passwd=user.passwd,  # Already hashed in main route
         team=user.team,
-        status=user.status or "inactive",
+        status="active",
         # lastlogin=user.lastlogin,
         logincount=user.logincount or 0,
         fullname=full_name.lower(),
@@ -54,26 +59,28 @@ def create_user_and_lead(db: Session, user: UserRegistration):
         googleId=user.googleId,
         reset_token=user.reset_token,
         token_expiry=user.token_expiry,
-        role=user.role or "candidate",
+        role="guest",
         visa_status=user.visa_status,
         notes=notes_text,
         lastmoddatetime=datetime.utcnow()
        
     )
 
-    new_lead = LeadORM(
-        full_name=full_name,
-        phone=user.phone,
-        email=uname,
-        status=user.status or "open",
-        address=user.address,
-        workstatus=user.visa_status,
-        notes=notes_text,
-        moved_to_candidate=False,
-        entry_date=datetime.utcnow(),
-        last_modified = datetime.utcnow()
-    )
-
     db.add(new_user)
-    db.add(new_lead)
+
+    if not existing_lead:
+        new_lead = LeadORM(
+            full_name=full_name,
+            phone=user.phone,
+            email=uname,
+            status="guest",
+            address=user.address,
+            workstatus=user.visa_status,
+            notes=notes_text,
+            moved_to_candidate=False,
+            entry_date=datetime.utcnow(),
+            last_modified=datetime.utcnow()
+        )
+        db.add(new_lead)
+
     db.commit()

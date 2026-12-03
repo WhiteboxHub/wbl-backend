@@ -84,3 +84,95 @@ def test_user_login_invalid_credentials(client):
     response = client.post("/api/login", data=login_payload)
     
     assert response.status_code in [404, 401]
+
+
+def test_default_signup_creates_active_guest_and_logs_in(client, mocker, db_session):
+    """
+    Every new public /api/signup registration automatically creates an active Guest account
+    without requiring a separate workflow or candidate/employee record.
+    """
+    from fapi.db.models import AuthUserORM, LeadORM
+
+    mocker.patch("fapi.api.routes.register.verify_recaptcha_token", return_value=True)
+    mocker.patch("fapi.api.routes.register.send_email_to_user")
+
+    payload = {
+        "uname": "default_guest@example.com",
+        "passwd": "GuestPassword1!",
+        "firstname": "Default",
+        "lastname": "Guest",
+        "phone": "1234567890",
+        "visa_status": None,
+        "recaptcha_token": "dummy_token",
+    }
+
+    reg_res = client.post("/api/signup", json=payload)
+    assert reg_res.status_code == 200, reg_res.text
+
+    db_user = db_session.query(AuthUserORM).filter(AuthUserORM.uname == "default_guest@example.com").first()
+    assert db_user is not None
+    role_val = db_user.role.value if hasattr(db_user.role, "value") else db_user.role
+    assert role_val == "guest"
+    assert db_user.status == "active"
+
+    assert db_session.query(LeadORM).filter(LeadORM.email == "default_guest@example.com").count() == 1
+
+    login_res = client.post(
+        "/api/login",
+        data={"username": "default_guest@example.com", "password": "GuestPassword1!"},
+    )
+    assert login_res.status_code == 200, login_res.text
+    token = login_res.json()["access_token"]
+
+    role_res = client.get("/api/user_role", headers={"Authorization": f"Bearer {token}"})
+    assert role_res.status_code == 200
+    assert role_res.json()["role"] == "guest"
+    assert role_res.json()["status"] == "active"
+    assert role_res.json()["is_admin"] is False
+    assert role_res.json()["is_employee"] is False
+
+
+def test_guest_signup_handles_existing_lead_without_duplicate(client, mocker, db_session):
+    """
+    If a visitor's email already exists in lead, public signup succeeds
+    without creating a duplicate LeadORM row.
+    """
+    from fapi.db.models import LeadORM
+
+    mocker.patch("fapi.api.routes.register.verify_recaptcha_token", return_value=True)
+    mocker.patch("fapi.api.routes.register.send_email_to_user")
+
+    db_session.add(LeadORM(full_name="Existing Lead", email="existing_lead_guest@example.com", status="open"))
+    db_session.commit()
+
+    res = client.post(
+        "/api/signup",
+        json={
+            "uname": "existing_lead_guest@example.com",
+            "passwd": "GuestPassword1!",
+            "firstname": "Existing",
+            "lastname": "Guest",
+            "phone": "1234567890",
+            "recaptcha_token": "dummy_token",
+        },
+    )
+    assert res.status_code == 200, res.text
+    assert db_session.query(LeadORM).filter(LeadORM.email == "existing_lead_guest@example.com").count() == 1
+
+
+def test_signup_rejects_non_guest_roles(client, mocker):
+    """Public signup must never allow self-assignment of candidate, employee, or admin roles."""
+    mocker.patch("fapi.api.routes.register.verify_recaptcha_token", return_value=True)
+    mocker.patch("fapi.api.routes.register.send_email_to_user")
+
+    for forbidden_role in ("admin", "employee", "candidate"):
+        res = client.post(
+            "/api/signup",
+            json={
+                "uname": f"{forbidden_role}_attempt@example.com",
+                "passwd": "Password1!",
+                "role": forbidden_role,
+                "recaptcha_token": "dummy_token",
+            },
+        )
+        assert res.status_code == 400

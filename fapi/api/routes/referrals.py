@@ -5,11 +5,12 @@ from fapi.db.models import LeadORM, AuthUserORM
 from fapi.db.schemas import LeadCreate
 from fapi.utils.email_utils import send_referral_emails
 from fapi.utils.user_dashboard_utils import get_current_user
+from fapi.utils.permission_gate import block_guest_access
 from datetime import datetime
 import logging
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(block_guest_access)])
 
 class ReferralCreate(LeadCreate):
     """Schema for referral submissions - extends LeadCreate"""

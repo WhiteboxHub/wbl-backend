@@ -59,6 +59,8 @@ from fapi.db.models import (
     CandidateORM,
     CandidateMarketingORM,
     CandidateLlmApiKeyORM,
+    GuestResumeORM,
+    GuestLlmApiKeyORM,
 )
 from fapi.ai_prep.models import (
     AiPrepAssessmentORM,
@@ -226,9 +228,9 @@ def _resolve_candidate_id(
         or uname == "admin"
     )
 
-    # 1. Parse requested_id if provided
+    # 1. Parse requested_id if provided ("me" resolves cleanly to the authenticated user)
     req_int: Optional[int] = None
-    if requested_id is not None:
+    if requested_id is not None and str(requested_id).strip().lower() != "me":
         try:
             req_int = int(requested_id)
         except (ValueError, TypeError):
@@ -255,6 +257,13 @@ def _resolve_candidate_id(
     if not candidate:
         if is_employee:
             return req_int if req_int is not None else getattr(current_user, "id", 0)
+        if role == "guest" and getattr(current_user, "id", None) is not None:
+            uid = int(current_user.id)
+            if req_int is not None and req_int not in (uid, -uid):
+                raise HTTPException(
+                    status_code=403, detail="Guest users can only access their own data."
+                )
+            return -uid
         raise HTTPException(
             status_code=404,
             detail="No candidate profile is associated with this authenticated account.",
@@ -269,13 +278,34 @@ def _resolve_candidate_id(
     return candidate.id
 
 
+def _get_owner_identity(db: Session, resolved_id: int) -> Tuple[Optional[str], Optional[str]]:
+    """Return (display_name, email) for a positive candidate.id or negative -authuser.id."""
+    if resolved_id < 0:
+        user = db.query(AuthUserORM).filter(AuthUserORM.id == -int(resolved_id)).first()
+        if not user:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Authenticated user not found.",
+            )
+        return (user.fullname or "").strip() or user.uname, user.uname
+    cand = db.query(CandidateORM).filter(CandidateORM.id == resolved_id).first()
+    if not cand:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Candidate with ID {resolved_id} not found.",
+        )
+    return cand.full_name, cand.email
+
+
 def _check_candidate_llm_db(db: Session, candidate_id: int) -> Dict[str, Any]:
-    """Queries candidate_llm_api_keys dynamically for the candidate via crud."""
+    """Queries stored LLM API keys dynamically for the candidate or guest via crud."""
     return crud.check_candidate_llm_key(db, candidate_id)
 
 
 def _check_candidate_resume_db(db: Session, candidate_id: int) -> Dict[str, Any]:
-    """Queries candidate_marketing and candidate tables dynamically."""
+    """Queries candidate_marketing or guest_resumes dynamically."""
+    if candidate_id < 0:
+        return crud.check_candidate_resume(db, candidate_id)
     cand = db.query(CandidateORM).filter(CandidateORM.id == candidate_id).first()
     candidate_name = cand.full_name if (cand and cand.full_name) else f"Candidate #{candidate_id}"
 
@@ -540,12 +570,7 @@ def assessment_readiness_precheck_logic(
     """
     resolved_id = _resolve_candidate_id(db, current_user, requested_id=candidate_id)
 
-    cand = db.query(CandidateORM).filter(CandidateORM.id == resolved_id).first()
-    if not cand:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Candidate with ID {resolved_id} not found.",
-        )
+    _get_owner_identity(db, resolved_id)
 
     llm_check = _check_candidate_llm_db(db, resolved_id)
     resume_check = _check_candidate_resume_db(db, resolved_id)
@@ -780,11 +805,9 @@ def candidate_list_assessments_logic(
     - Staff / Admin users can view any candidate's assessments.
     """
     resolved_candidate_id = _resolve_candidate_id(db, current_user, requested_id=candidate_id)
-    cand = db.query(CandidateORM).filter(CandidateORM.id == resolved_candidate_id).first()
-    if not cand:
-        raise HTTPException(status_code=404, detail="Candidate not found.")
-    candidate_name = cand.full_name if (cand and cand.full_name) else None
-    candidate_email = cand.email if (cand and cand.email) else None
+    owner_name, owner_email = _get_owner_identity(db, resolved_candidate_id)
+    candidate_name = owner_name or None
+    candidate_email = owner_email or None
 
     items, total = crud.list_candidate_assessments(
         db=db,

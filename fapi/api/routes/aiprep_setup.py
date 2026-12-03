@@ -14,28 +14,28 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 @router.get("/summary")
-def get_resume_summary(session_id: str, _auth=Depends(get_current_user), db: Session = Depends(get_db)):
-    return aiprep_setup_utils.get_resume_summary_logic(session_id, db)
+def get_resume_summary(session_id: str, current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
+    return aiprep_setup_utils.get_resume_summary_logic(session_id, db, current_user=current_user)
 
 @router.post("/init")
-def init_session(data: SetupInit, _auth=Depends(get_current_user), db: Session = Depends(get_db)):
-    return aiprep_setup_utils.init_session_logic(data, db)
+def init_session(data: SetupInit, current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
+    return aiprep_setup_utils.init_session_logic(data, db, current_user=current_user)
 
 @router.post("/init-and-summary")
-def init_and_summary(data: SetupInit, _auth=Depends(get_current_user), db: Session = Depends(get_db)):
-    return aiprep_setup_utils.init_and_summary_logic(data, db)
+def init_and_summary(data: SetupInit, current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
+    return aiprep_setup_utils.init_and_summary_logic(data, db, current_user=current_user)
 
 @router.post("/sync-from-wbl")
-async def sync_from_wbl(data: SyncFromWblRequest, _auth=Depends(get_current_user), db: Session = Depends(get_db)):
-    return await aiprep_setup_utils.sync_from_wbl_logic(data, db)
+async def sync_from_wbl(data: SyncFromWblRequest, current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
+    return await aiprep_setup_utils.sync_from_wbl_logic(data, db, current_user=current_user)
 
 @router.get("/me")
-def get_current_user(current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
-    return aiprep_setup_utils.get_current_user_logic(current_user.uname, db)
+def get_setup_user(current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
+    return aiprep_setup_utils.get_current_user_logic(current_user.uname, db, current_user=current_user)
 
 @router.get("/setup-status")
 def get_setup_status(current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
-    return aiprep_setup_utils.get_setup_status_logic(current_user.uname, db)
+    return aiprep_setup_utils.get_setup_status_logic(current_user.uname, db, current_user=current_user)
 
 @router.post("/resume", status_code=201)
 async def upload_resume_file(
@@ -45,15 +45,19 @@ async def upload_resume_file(
     _auth=Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    return await aiprep_setup_utils.upload_resume_file_logic(file, resume_json, current_user.uname, db)
+    return await aiprep_setup_utils.upload_resume_file_logic(file, resume_json, current_user.uname, db, current_user=current_user)
 
 @router.get("/resume")
 def get_resume(current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
-    return aiprep_setup_utils.get_resume_logic(current_user.uname, db)
+    return aiprep_setup_utils.get_resume_logic(current_user.uname, db, current_user=current_user)
 
 @router.put("/resume")
 def update_resume(body: ResumeCreate, current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
-    return aiprep_setup_utils.update_resume_logic(body, current_user.uname, db)
+    return aiprep_setup_utils.update_resume_logic(body, current_user.uname, db, current_user=current_user)
+
+@router.delete("/resume")
+def delete_resume(current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
+    return aiprep_setup_utils.delete_resume_logic(current_user.uname, db, current_user=current_user)
 
 @router.post("/api-keys", status_code=201)
 def add_api_key(body: APIKeyCreate, current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):

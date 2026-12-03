@@ -20,6 +20,8 @@ from fapi.db.models import (
     CandidateORM,
     CandidateMarketingORM,
     CandidateLlmApiKeyORM,
+    GuestResumeORM,
+    GuestLlmApiKeyORM,
     AuthUserORM,
 )
 from fapi.utils.coderpad_openai_key import _plaintext_api_key
@@ -271,7 +273,24 @@ def list_assessments_for_employee(
     limit: int = 50,
     offset: int = 0,
 ) -> Tuple[List[AiPrepAssessmentORM], int]:
-    return list_assessments(db, candidate_id=candidate_id, status=status, limit=limit, offset=offset)
+    if candidate_id is not None:
+        return list_assessments(db, candidate_id=candidate_id, status=status, limit=limit, offset=offset)
+    if limit is None or limit < 1 or limit > MAX_PAGE_SIZE:
+        limit = DEFAULT_PAGE_SIZE
+    if offset is None or offset < 0:
+        offset = 0
+    query = db.query(AiPrepAssessmentORM).filter(AiPrepAssessmentORM.candidate_id > 0)
+    if status:
+        query = query.filter(AiPrepAssessmentORM.status == status)
+    total = query.order_by(None).count()
+    items = (
+        query
+        .order_by(desc(AiPrepAssessmentORM.created_at), desc(AiPrepAssessmentORM.id))
+        .limit(limit)
+        .offset(offset)
+        .all()
+    )
+    return items, total
 
 
 def save_assessment_data(
@@ -745,13 +764,21 @@ def update_question(db: Session, question_id: int, question_in: Dict[str, Any]) 
 # ---------------------------------------------------------------------------
 
 def check_candidate_llm_key(db: Session, candidate_id: int) -> Dict[str, Any]:
-    """Checks whether the candidate has a configured, active LLM key."""
-    key_row = (
-        db.query(CandidateLlmApiKeyORM)
-        .filter(CandidateLlmApiKeyORM.candidate_id == candidate_id)
-        .order_by(desc(CandidateLlmApiKeyORM.is_default), desc(CandidateLlmApiKeyORM.id))
-        .first()
-    )
+    """Checks whether the candidate or guest has a configured, active LLM key."""
+    if candidate_id < 0:
+        key_row = (
+            db.query(GuestLlmApiKeyORM)
+            .filter(GuestLlmApiKeyORM.authuser_id == -int(candidate_id))
+            .order_by(desc(GuestLlmApiKeyORM.is_default), desc(GuestLlmApiKeyORM.id))
+            .first()
+        )
+    else:
+        key_row = (
+            db.query(CandidateLlmApiKeyORM)
+            .filter(CandidateLlmApiKeyORM.candidate_id == candidate_id)
+            .order_by(desc(CandidateLlmApiKeyORM.is_default), desc(CandidateLlmApiKeyORM.id))
+            .first()
+        )
 
     if not key_row or not key_row.api_key:
         return {
@@ -778,19 +805,76 @@ def check_candidate_llm_key(db: Session, candidate_id: int) -> Dict[str, Any]:
 def get_candidate_llm_config(db: Session, candidate_id: int) -> Dict[str, Any]:
     cfg = check_candidate_llm_key(db, candidate_id)
     if cfg.get("is_configured"):
-        key_row = (
-            db.query(CandidateLlmApiKeyORM)
-            .filter(CandidateLlmApiKeyORM.candidate_id == candidate_id)
-            .order_by(desc(CandidateLlmApiKeyORM.is_default), desc(CandidateLlmApiKeyORM.id))
-            .first()
-        )
+        if candidate_id < 0:
+            key_row = (
+                db.query(GuestLlmApiKeyORM)
+                .filter(GuestLlmApiKeyORM.authuser_id == -int(candidate_id))
+                .order_by(desc(GuestLlmApiKeyORM.is_default), desc(GuestLlmApiKeyORM.id))
+                .first()
+            )
+        else:
+            key_row = (
+                db.query(CandidateLlmApiKeyORM)
+                .filter(CandidateLlmApiKeyORM.candidate_id == candidate_id)
+                .order_by(desc(CandidateLlmApiKeyORM.is_default), desc(CandidateLlmApiKeyORM.id))
+                .first()
+            )
         if key_row and key_row.api_key:
             cfg["api_key"] = _plaintext_api_key(str(key_row.api_key))
     return cfg
 
 
 def check_candidate_resume(db: Session, candidate_id: int) -> Dict[str, Any]:
-    """Checks whether the candidate has an uploaded and parsed resume."""
+    """Checks whether the candidate or guest has an uploaded and parsed resume."""
+    if candidate_id < 0:
+        auth_id = -int(candidate_id)
+        user = db.query(AuthUserORM).filter(AuthUserORM.id == auth_id).first()
+        if not user:
+            return {
+                "status": "failure",
+                "has_resume": False,
+                "has_parsed_json": False,
+                "candidate_name": None,
+                "current_title": None,
+                "skills": [],
+                "message": "Authenticated user not found.",
+            }
+        guest_res = db.query(GuestResumeORM).filter(GuestResumeORM.authuser_id == auth_id).first()
+        guest_name = (user.fullname or "").strip() or user.uname
+        parsed_json = None
+        if guest_res and guest_res.resume_json:
+            if isinstance(guest_res.resume_json, dict):
+                parsed_json = guest_res.resume_json
+            elif isinstance(guest_res.resume_json, str):
+                try:
+                    parsed_json = json.loads(guest_res.resume_json)
+                except Exception:
+                    parsed_json = None
+        has_resume = bool(guest_res and (guest_res.resume_filename or parsed_json))
+        if not has_resume and not parsed_json:
+            return {
+                "status": "failure",
+                "has_resume": False,
+                "has_parsed_json": False,
+                "candidate_name": guest_name,
+                "current_title": None,
+                "skills": [],
+                "message": "Please upload your resume in 'My Resume' before starting.",
+            }
+        current_title: Optional[str] = None
+        if parsed_json:
+            raw_title = parsed_json.get("current_title") or parsed_json.get("title") or (parsed_json.get("basics") or {}).get("label")
+            current_title = str(raw_title).strip() if raw_title else None
+        return {
+            "status": "valid",
+            "has_resume": True,
+            "has_parsed_json": bool(parsed_json),
+            "candidate_name": guest_name,
+            "current_title": current_title,
+            "skills": [],
+            "message": "Resume is verified and ready in 'My Resume'.",
+        }
+
     candidate = db.query(CandidateORM).filter(CandidateORM.id == candidate_id).first()
     if not candidate:
         return {
@@ -850,6 +934,9 @@ def check_candidate_resume(db: Session, candidate_id: int) -> Dict[str, Any]:
 
 
 def get_candidate_resume_json(db: Session, candidate_id: int) -> Optional[Dict[str, Any]]:
+    if candidate_id < 0:
+        guest_res = db.query(GuestResumeORM).filter(GuestResumeORM.authuser_id == -int(candidate_id)).first()
+        return guest_res.resume_json if guest_res and isinstance(guest_res.resume_json, dict) else None
     mktg = (
         db.query(CandidateMarketingORM)
         .filter(CandidateMarketingORM.candidate_id == candidate_id)
@@ -860,6 +947,15 @@ def get_candidate_resume_json(db: Session, candidate_id: int) -> Optional[Dict[s
 
 
 def save_candidate_resume_json(db: Session, candidate_id: int, resume_data: Dict[str, Any]) -> bool:
+    if candidate_id < 0:
+        auth_id = -int(candidate_id)
+        guest_res = db.query(GuestResumeORM).filter(GuestResumeORM.authuser_id == auth_id).first()
+        if guest_res:
+            guest_res.resume_json = resume_data
+            guest_res.updated_at = datetime.utcnow()
+            db.commit()
+            return True
+        return False
     mktg = (
         db.query(CandidateMarketingORM)
         .filter(CandidateMarketingORM.candidate_id == candidate_id)

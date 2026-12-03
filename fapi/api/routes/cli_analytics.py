@@ -21,10 +21,15 @@ from fapi.db.schemas import (
 )
 from fapi.utils import cli_analytics_utils
 from fapi.utils.auth_dependencies import staff_or_admin_required, get_current_user
+from fapi.utils.permission_gate import block_guest_access
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/analytics", tags=["WboxCLI Analytics"])
+router = APIRouter(
+    prefix="/analytics",
+    tags=["WboxCLI Analytics"],
+    dependencies=[Depends(block_guest_access)],
+)
 
 
 @router.post("/usage_events/bulk", response_model=CliUsageEventBulkResponse)

@@ -6,7 +6,25 @@ from fapi.core.cache import cache_result, invalidate_cache
 from fapi.utils.google_calendar_utils import create_calendar_event, update_calendar_event, delete_calendar_event, create_meet_event
 import random
 
-from fapi.db.models import AuthUserORM, Batch, CandidateORM, CandidatePlacementORM, CandidateMarketingORM, CandidateInterview, CandidatePreparation, EmployeeORM, PlacementFeeCollection, Session as SessionModel, JobLinkClicksORM, JobListingORM, CodeSnippetORM, CodeExecutionLogORM, CoderpadQuestionORM
+from fapi.db.models import (
+    AuthUserORM,
+    Batch,
+    CandidateORM,
+    CandidatePlacementORM,
+    CandidateMarketingORM,
+    CandidateInterview,
+    CandidatePreparation,
+    EmployeeORM,
+    PlacementFeeCollection,
+    Session as SessionModel,
+    JobLinkClicksORM,
+    JobListingORM,
+    CodeSnippetORM,
+    CodeExecutionLogORM,
+    CoderpadQuestionORM,
+    GuestLlmApiKeyORM,
+    CandidateLlmApiKeyORM,
+)
 from fapi.utils.encryption_utils import decrypt_api_key
 from fapi.db.schemas import CandidateMarketingCreate, CandidateInterviewCreate, CandidateBase, BatchOut, CandidatePlacementUpdate, CandidateMarketingUpdate, CandidateInterviewUpdate, CandidatePreparationCreate, CandidatePreparationUpdate, CandidateInterviewOut
 from fapi.db.schemas import PositionStatusEnum, PositionTypeEnum, EmploymentModeEnum
@@ -130,6 +148,56 @@ def create_candidate(candidate_data: dict) -> int:
 
         new_candidate = CandidateORM(**candidate_data)
         db.add(new_candidate)
+        db.flush()
+
+        if new_candidate.email:
+            auth_user = (
+                db.query(AuthUserORM)
+                .filter(func.lower(AuthUserORM.uname) == func.lower(new_candidate.email))
+                .first()
+            )
+            if auth_user:
+                cur_role = getattr(auth_user, "role", None)
+                if hasattr(cur_role, "value"):
+                    cur_role = cur_role.value
+                cur_role_str = str(cur_role).lower().strip() if cur_role else ""
+                if cur_role_str in ("", "guest"):
+                    auth_user.role = "candidate"
+                    # Carry over any Guest LLM API keys and AI Prep assessments to the new Candidate ID
+                    try:
+                        guest_keys = (
+                            db.query(GuestLlmApiKeyORM)
+                            .filter(GuestLlmApiKeyORM.authuser_id == auth_user.id)
+                            .all()
+                        )
+                        for gk in guest_keys:
+                            db.add(
+                                CandidateLlmApiKeyORM(
+                                    candidate_id=new_candidate.id,
+                                    provider_name=gk.provider_name,
+                                    api_key=gk.api_key,
+                                    model_name=gk.model_name,
+                                    created_at=gk.created_at,
+                                    updated_at=gk.updated_at,
+                                    last_used_at=gk.last_used_at,
+                                    voice_enabled=gk.voice_enabled,
+                                    is_default=gk.is_default,
+                                    status=gk.status,
+                                    failure_reason=gk.failure_reason,
+                                    failure_code=gk.failure_code,
+                                    last_validated_at=gk.last_validated_at,
+                                )
+                            )
+                        from fapi.ai_prep.models import AiPrepAssessmentORM
+                        db.query(AiPrepAssessmentORM).filter(
+                            AiPrepAssessmentORM.candidate_id == -int(auth_user.id)
+                        ).update({AiPrepAssessmentORM.candidate_id: new_candidate.id})
+                    except Exception as mig_err:
+                        logger.warning(f"Non-fatal guest-to-candidate AI Prep migration note: {mig_err}")
+                cand_status = str(getattr(new_candidate, "status", "") or "").lower().strip()
+                if cand_status in ("active", "closed"):
+                    auth_user.status = "active"
+
         db.commit()
         db.refresh(new_candidate)
 
@@ -167,6 +235,23 @@ def update_candidate(candidate_id: int, candidate_data: dict):
             setattr(candidate, key, value)
 
         db.flush()
+
+        if candidate.email:
+            cand_status = str(getattr(candidate, "status", "") or "").lower().strip()
+            if cand_status in ("active", "closed"):
+                auth_user = (
+                    db.query(AuthUserORM)
+                    .filter(func.lower(AuthUserORM.uname) == func.lower(candidate.email))
+                    .first()
+                )
+                if auth_user:
+                    cur_role = getattr(auth_user, "role", None)
+                    if hasattr(cur_role, "value"):
+                        cur_role = cur_role.value
+                    cur_role_str = str(cur_role).lower().strip() if cur_role else ""
+                    if cur_role_str in ("", "guest"):
+                        auth_user.role = "candidate"
+                    auth_user.status = "active"
 
         # If candidate status is updated to closed, deactivate active prep, marketing, and placement records
         if candidate.status and str(candidate.status).lower() == "closed":

@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
-from fapi.utils.user_dashboard_utils import get_current_user
+from fapi.utils.auth_dependencies import get_current_user
 from fapi.db.models import AuthUserORM, CandidateORM
 from fapi.db.database import get_db
 
@@ -18,9 +18,12 @@ def read_user_dashboard(
     candidate = db.query(CandidateORM).filter(CandidateORM.email == current_user.uname).first()
     
     return {
+        "id": current_user.id,
+        "authuser_id": current_user.id,
         "uname": current_user.uname,
         "full_name": current_user.fullname,
         "phone": current_user.phone,
         "login_count": current_user.logincount,
         "candidate_id": candidate.id if candidate else None,
+        "role": current_user.role,
     }

@@ -173,6 +173,32 @@ async def startup_event():
             except Exception as e:
                 logger.info(f"Column sync check error for {tbl}: {e}")
 
+    # Ensure authuser.role MySQL ENUM includes 'guest' without affecting existing records
+    if engine.dialect.name == "mysql":
+        try:
+            with engine.connect() as conn:
+                col_info = conn.execute(text("SHOW COLUMNS FROM authuser LIKE 'role'")).fetchone()
+                if col_info and len(col_info) > 1:
+                    col_type = str(col_info[1] or "")
+                    if "enum(" in col_type.lower() and "'guest'" not in col_type.lower():
+                        conn.execute(
+                            text(
+                                "ALTER TABLE authuser MODIFY COLUMN role "
+                                "ENUM('admin', 'employee', 'candidate', 'guest') DEFAULT 'candidate'"
+                            )
+                        )
+                        conn.commit()
+        except Exception as e:
+            logger.info(f"authuser.role ENUM sync check error: {e}")
+
+    # Ensure guest resume and guest LLM key tables exist without modifying candidate tables
+    try:
+        from fapi.db.models import GuestResumeORM, GuestLlmApiKeyORM
+        GuestResumeORM.__table__.create(bind=engine, checkfirst=True)
+        GuestLlmApiKeyORM.__table__.create(bind=engine, checkfirst=True)
+    except Exception as e:
+        logger.info(f"Guest table creation check error: {e}")
+
     # Ensure user_id column exists in application_report (for older DB schemas)
     try:
         with engine.connect() as conn:

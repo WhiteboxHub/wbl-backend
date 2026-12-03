@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 from typing import List, Optional
 from fapi.db import schemas
 from fapi.db.database import get_db
+from fapi.utils.permission_gate import block_guest_access
 from fapi.utils.employeetasks_utils import (
     get_all_tasks,
     create_task,
@@ -11,7 +12,7 @@ from fapi.utils.employeetasks_utils import (
     get_employee_tasks_version
 )
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(block_guest_access)])
 
 @router.head("/employee-tasks/")
 def check_tasks_version(db: Session = Depends(get_db)):
