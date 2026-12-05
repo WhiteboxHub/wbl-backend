@@ -290,7 +290,7 @@ class OpenRouterProvider(BaseLLMProvider):
     display_name = "OpenRouter"
     key_prefixes = ["sk-or-v1-", "sk-or-"]
     fallback_models = [
-        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "fish-audio/transcribe-2-pro:free",
         "google/gemma-4-26b-a4b-it:free",
     ]
     free_models = [

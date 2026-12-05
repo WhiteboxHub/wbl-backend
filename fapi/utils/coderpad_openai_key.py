@@ -447,7 +447,7 @@ _DEFAULT_MODEL_BY_PROVIDER: Dict[str, str] = {
     "Groq": "llama-3.3-70b-versatile",
     "Grok": "grok-2-1212",
     "DeepSeek": "deepseek-chat",
-    "OpenRouter": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "OpenRouter": "google/gemma-4-26b-a4b-it:free",
 }
 
 
@@ -1052,6 +1052,10 @@ async def test_llm_key_for_user(
 
     primary_model = (row.model_name or "").strip() or _default_model_for_provider(provider)
     models_to_test: List[str] = [primary_model]
+    if provider == "OpenRouter":
+        for fm in OpenRouterProvider.free_models:
+            if fm not in models_to_test:
+                models_to_test.append(fm)
 
     results: List[Dict[str, Any]] = []
     account_credits: Optional[Dict[str, Any]] = None
