@@ -555,6 +555,9 @@ async def test_llm_connection(
 
     selected_model = model or DEFAULT_MODELS.get(resolved_provider, "")
 
+    import time
+    t0 = time.monotonic()
+
     test_system = "You are a test assistant. Return ONLY a valid JSON object: {\"status\": \"ok\", \"connection\": \"verified\"}"
     test_user = "Ping test"
 
@@ -568,7 +571,7 @@ async def test_llm_connection(
         payload = {
             "contents": [{"role": "user", "parts": [{"text": test_user}]}],
             "systemInstruction": {"parts": [{"text": test_system}]},
-            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 100, "responseMimeType": "application/json"},
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 206, "responseMimeType": "application/json"},
         }
         response_json, headers_dict = await _execute_http_post(
             url=url, headers={"Content-Type": "application/json"}, payload=payload, timeout_seconds=timeout_seconds, provider="gemini"
@@ -617,10 +620,32 @@ async def test_llm_connection(
         )
         choices = response_json.get("choices", [])
         if choices:
-            response_text = choices[0].get("message", {}).get("content", "")
+            msg_obj = choices[0].get("message", {}) or {}
+            response_text = msg_obj.get("content") or msg_obj.get("reasoning") or ""
 
     else:
         raise LLMClientError(f"Unsupported provider '{resolved_provider}'", provider=resolved_provider)
+
+    latency_ms = int((time.monotonic() - t0) * 1000)
+
+    # Verify non-empty response and whether valid JSON was returned
+    clean_text = (response_text or "").strip()
+    if not clean_text:
+        raise LLMResponseFormatError(
+            f"{resolved_provider} ({selected_model}) returned an empty response",
+            provider=resolved_provider,
+        )
+
+    json_verified = False
+    try:
+        # Strip optional markdown code fences before parsing
+        candidate_json = clean_text
+        if candidate_json.startswith("```"):
+            candidate_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", candidate_json, flags=re.IGNORECASE | re.DOTALL).strip()
+        parsed = json.loads(candidate_json)
+        json_verified = isinstance(parsed, dict)
+    except Exception:
+        json_verified = False
 
     # 1. Extract Token Usage from Body
     tokens_used = _extract_token_usage(response_json)
@@ -635,7 +660,9 @@ async def test_llm_connection(
         "success": True,
         "provider": resolved_provider,
         "model": selected_model,
-        "response_text": response_text.strip(),
+        "latency_ms": latency_ms,
+        "json_verified": json_verified,
+        "response_text": clean_text,
         "tokens_used_this_call": tokens_used,
         "tokens_remaining": rate_limits["tokens_remaining"],
         "tokens_limit": rate_limits["tokens_limit"],
@@ -733,7 +760,7 @@ async def _execute_http_post(
     timeout_seconds: float,
     provider: str,
     max_retries: int = 3,
-    retry_delays: Optional[List[float]] = None,
+    retry_delays: Optional[list[float]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """
     Executes an HTTP POST request asynchronously without blocking the event loop.

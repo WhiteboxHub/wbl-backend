@@ -447,8 +447,17 @@ _DEFAULT_MODEL_BY_PROVIDER: Dict[str, str] = {
     "Groq": "llama-3.3-70b-versatile",
     "Grok": "grok-2-1212",
     "DeepSeek": "deepseek-chat",
-    "OpenRouter": "openai/gpt-4o",
+    "OpenRouter": "google/gemma-4-26b-a4b-it:free",
 }
+
+
+def resolve_llm_key_mode(provider_name: Optional[str], model_name: Optional[str]) -> str:
+    """Derive 'free' vs 'paid' from existing provider_name and model_name columns."""
+    prov = (provider_name or "").strip().lower()
+    model = (model_name or "").strip().lower()
+    if prov == "openrouter" and (not model or model.endswith(":free")):
+        return "free"
+    return "paid"
 
 
 def normalize_llm_provider_name(provider_name: str) -> str:
@@ -720,13 +729,17 @@ def list_candidate_llm_keys_for_user(
         masked = mask_openai_api_key(secret) if secret else ""
         entry = getattr(r, "created_at", None)
         rid = int(r.id)
+        prov_name = str(r.provider_name or "Unknown")
+        mode = resolve_llm_key_mode(prov_name, r.model_name)
         out.append(
             {
                 "id": rid,
-                "provider_name": str(r.provider_name or "Unknown"),
+                "provider_name": prov_name,
                 "masked_key": masked or "••••••••••••",
                 "api_key": None,
                 "model_name": r.model_name,
+                "mode": mode,
+                "cost": mode,
                 "entry_date": entry,
                 "voice_enabled": _resolve_voice_enabled(r, api_keys_voice),
                 "is_default": bool(default_by_id.get(rid, False)),
@@ -736,6 +749,37 @@ def list_candidate_llm_keys_for_user(
             }
         )
     return out
+
+
+def get_active_llm_mode_for_user(
+    db: Session,
+    current_user: AuthUserORM,
+) -> Dict[str, Any]:
+    """Return active/default key provider, model, and free/paid mode for AI PrepTool chip."""
+    rows = list_candidate_llm_keys_for_user(db, current_user)
+    if not rows:
+        return {
+            "configured": False,
+            "key_id": None,
+            "provider_name": None,
+            "model_name": None,
+            "mode": None,
+            "cost": None,
+            "label": "Not configured",
+        }
+    active = next((r for r in rows if r.get("is_default")), rows[0])
+    prov = active.get("provider_name") or "OpenAI"
+    mode = active.get("mode") or "paid"
+    mode_label = "Free" if mode == "free" else "Paid"
+    return {
+        "configured": True,
+        "key_id": active.get("id"),
+        "provider_name": prov,
+        "model_name": active.get("model_name"),
+        "mode": mode,
+        "cost": mode,
+        "label": f"{prov} · {mode_label}",
+    }
 
 
 def reveal_candidate_llm_key_by_id(
@@ -962,3 +1006,125 @@ def finish_setup_for_user(
             "error_code": "NO_USABLE_LLM_KEY",
             "error": f"LLM API key validation failed: {message}",
         }
+async def test_llm_key_for_user(
+    db: Session,
+    current_user: AuthUserORM,
+    key_id: int,
+) -> Dict[str, Any]:
+    """Run a live structured-prompt inference test against the key's configured model(s)."""
+    from datetime import datetime, timezone
+    from fapi.ai_prep.clients.llm_client import (
+        LLMAuthenticationError,
+        test_llm_connection,
+    )
+    from fapi.utils.llm_provider_registry import OpenRouterProvider
+
+    candidate_id = _candidate_id_for_user(db, current_user)
+    row = (
+        db.query(CandidateLlmApiKeyORM)
+        .filter(
+            CandidateLlmApiKeyORM.id == key_id,
+            CandidateLlmApiKeyORM.candidate_id == candidate_id,
+        )
+        .first()
+    )
+    if not row:
+        raise LookupError("LLM API key not found")
+
+    secret = _row_secret(row)
+    if not secret:
+        raise ValueError("Stored LLM API key is empty")
+
+    provider = normalize_llm_provider_name(row.provider_name)
+    client_provider_map = {
+        "OpenAI": "openai",
+        "Claude": "anthropic",
+        "Gemini": "gemini",
+        "Groq": "groq",
+        "DeepSeek": "deepseek",
+        "OpenRouter": "openrouter",
+        "Mistral": "mistral",
+        "Grok": "xai",
+        "Together": "together",
+        "Perplexity": "perplexity",
+    }
+    client_provider = client_provider_map.get(provider, provider.lower())
+
+    primary_model = (row.model_name or "").strip() or _default_model_for_provider(provider)
+    models_to_test: List[str] = [primary_model]
+    if provider == "OpenRouter":
+        for fm in OpenRouterProvider.free_models:
+            if fm not in models_to_test:
+                models_to_test.append(fm)
+
+    results: List[Dict[str, Any]] = []
+    account_credits: Optional[Dict[str, Any]] = None
+    requests_remaining: Optional[int] = None
+    saw_auth_error = False
+
+    for model_id in models_to_test:
+        try:
+            res = await test_llm_connection(
+                api_key=secret,
+                provider=client_provider,
+                model=model_id,
+                timeout_seconds=30.0,
+            )
+            if account_credits is None and res.get("account_credits") is not None:
+                account_credits = res.get("account_credits")
+            if requests_remaining is None and res.get("requests_remaining") is not None:
+                requests_remaining = res.get("requests_remaining")
+
+            results.append(
+                {
+                    "model": model_id,
+                    "success": bool(res.get("success")),
+                    "error": None,
+                }
+            )
+        except LLMAuthenticationError as exc:
+            saw_auth_error = True
+            results.append(
+                {
+                    "model": model_id,
+                    "success": False,
+                    "error": str(exc),
+                }
+            )
+        except Exception as exc:
+            results.append(
+                {
+                    "model": model_id,
+                    "success": False,
+                    "error": str(exc),
+                }
+            )
+
+    passed = [r for r in results if r["success"]]
+    overall_success = len(passed) > 0
+    if overall_success and len(passed) == len(results):
+        summary_msg = f"All {len(results)} model(s) passed live prompt test."
+    elif overall_success:
+        summary_msg = f"{len(passed)}/{len(results)} model(s) passed live prompt test."
+    else:
+        first_err = next((r["error"] for r in results if r.get("error")), "Model test failed")
+        summary_msg = f"Live prompt test failed: {first_err}"
+
+    try:
+        row.status = "active" if overall_success else ("invalid" if saw_auth_error else "inactive")
+        row.failure_reason = None if overall_success else summary_msg[:500]
+        row.last_validated_at = datetime.now(timezone.utc)
+        db.commit()
+    except Exception:
+        db.rollback()
+        db.expire(row)
+
+    return {
+        "id": key_id,
+        "provider_name": provider,
+        "overall_success": overall_success,
+        "message": summary_msg,
+        "account_credits": account_credits,
+        "requests_remaining": requests_remaining,
+        "results": results,
+    }

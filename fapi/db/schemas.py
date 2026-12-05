@@ -4415,12 +4415,40 @@ class CandidateLlmKeyListItemOut(BaseModel):
     masked_key: str
     api_key: Optional[str] = None
     model_name: Optional[str] = None
+    mode: str = "paid"
+    cost: str = "paid"
     entry_date: Optional[datetime] = None
     voice_enabled: bool = False
     is_default: bool = False
     validation_status: str = "inactive"
     validation_message: Optional[str] = None
     last_validated_at: Optional[datetime] = None
+
+
+class CoderpadActiveLlmModeOut(BaseModel):
+    configured: bool
+    key_id: Optional[int] = None
+    provider_name: Optional[str] = None
+    model_name: Optional[str] = None
+    mode: Optional[str] = None
+    cost: Optional[str] = None
+    label: str
+
+
+class CoderpadLlmKeyTestModelResultOut(BaseModel):
+    model: str
+    success: bool
+    error: Optional[str] = None
+
+
+class CoderpadLlmKeyTestOut(BaseModel):
+    id: int
+    provider_name: str
+    overall_success: bool
+    message: str
+    account_credits: Optional[Dict[str, Any]] = None
+    requests_remaining: Optional[int] = None
+    results: List[CoderpadLlmKeyTestModelResultOut]
 
 
 class CoderpadLlmKeyVoiceEnabledIn(BaseModel):
