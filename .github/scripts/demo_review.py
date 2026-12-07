@@ -60,6 +60,44 @@ def is_excluded_file(filepath: str, repo_path: str, patterns):
 
 VALID_AUTH_DEPENDENCIES = ['get_current_user', 'require_admin', 'require_staff', 'staff_or_admin_required', 'enforce_access']
 
+# Intentionally unauthenticated public auth entry points (file_path, http_method, route_path, handler_name)
+PUBLIC_AUTH_ENDPOINTS = {
+    ("fapi/api/routes/google_auth.py", "post", "/check_user/", "check_user_exists"),
+    ("fapi/api/routes/google_auth.py", "post", "/check_user_direct/", "check_user_exists_direct"),
+    ("fapi/api/routes/google_auth.py", "post", "/google_users/", "register_google_user"),
+    ("fapi/api/routes/google_auth.py", "post", "/google_login/", "login_google_user"),
+    ("fapi/api/routes/google_auth.py", "post", "/verify_google_token/", "verify_google_token"),
+    ("fapi/api/routes/register.py", "post", "/signup", "register_user_api"),
+    ("fapi/api/routes/login.py", "post", "/login", "login_for_access_token"),
+    ("fapi/api/routes/password.py", "post", "/forget-password", "forget_password"),
+    ("fapi/api/routes/password.py", "post", "/reset-password", "reset_password"),
+    ("fapi/api/routes/password.py", "post", "/verify-token", "verify_token_endpoint"),
+}
+
+
+def _is_exempt_public_auth_endpoint(f_norm: str, node: ast.AST, endpoint_dec: ast.Call) -> bool:
+    """Return True only for known public auth endpoints that cannot require a JWT."""
+    method = endpoint_dec.func.attr.lower()
+    route_path = None
+    if endpoint_dec.args and isinstance(endpoint_dec.args[0], ast.Constant) and isinstance(endpoint_dec.args[0].value, str):
+        route_path = endpoint_dec.args[0].value
+    else:
+        for kw in endpoint_dec.keywords:
+            if kw.arg == "path" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                route_path = kw.value.value
+                break
+    if route_path is None:
+        return False
+
+    rel_norm = f_norm.lstrip("./")
+    return any(
+        (rel_norm == fp or rel_norm.endswith(f"/{fp}"))
+        and method == m
+        and route_path == rp
+        and node.name == fn
+        for fp, m, rp, fn in PUBLIC_AUTH_ENDPOINTS
+    )
+
 BUG_REPORT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -220,12 +258,12 @@ def run_static_analysis(f, lines, modified_public_apis):
                             "evidence": f"Function '{node.name}' exceeds 150 lines ({end-start} lines) at line {start}."
                         })
                     
-                    is_endpoint = False
+                    endpoint_dec = None
                     for dec in node.decorator_list:
                         if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr in ('get', 'post', 'put', 'delete', 'patch'):
-                            is_endpoint = True
+                            endpoint_dec = dec
                             break
-                    if is_endpoint:
+                    if endpoint_dec is not None and not _is_exempt_public_auth_endpoint(f_norm, node, endpoint_dec):
                         has_auth = False
                         for arg in getattr(node.args, 'args', []) + getattr(node.args, 'kwonlyargs', []):
                             if arg.arg in VALID_AUTH_DEPENDENCIES: has_auth = True
