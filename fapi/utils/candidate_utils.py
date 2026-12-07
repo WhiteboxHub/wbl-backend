@@ -23,7 +23,9 @@ from fapi.db.models import (
     CodeExecutionLogORM,
     CoderpadQuestionORM,
     GuestLlmApiKeyORM,
+    GuestResumeORM,
     CandidateLlmApiKeyORM,
+    LeadORM,
 )
 from fapi.utils.encryption_utils import decrypt_api_key
 from fapi.db.schemas import CandidateMarketingCreate, CandidateInterviewCreate, CandidateBase, BatchOut, CandidatePlacementUpdate, CandidateMarketingUpdate, CandidateInterviewUpdate, CandidatePreparationCreate, CandidatePreparationUpdate, CandidateInterviewOut
@@ -129,6 +131,177 @@ def get_candidate_by_id(db: Session, candidate_id: int) -> Dict:
 
 
 
+def _get_default_batch_id(db: Session) -> Optional[int]:
+    """Return the active batch ID or fall back to the most recent batch record."""
+    from fapi.utils.batch_utils import get_current_batch
+    current_batch = get_current_batch(db)
+    if current_batch:
+        return current_batch.batchid
+    fallback_batch = db.query(Batch).order_by(Batch.batchid.desc()).first()
+    return fallback_batch.batchid if fallback_batch else None
+
+
+def _extract_note_value(notes: Optional[str], key: str) -> Optional[str]:
+    """Extract real semicolon-delimited fields (e.g. Education / Experience) stored during signup."""
+    if not notes:
+        return None
+    prefix = f"{key.lower()}:"
+    for part in str(notes).split(";"):
+        trimmed = part.strip()
+        if trimmed.lower().startswith(prefix):
+            val = trimmed.split(":", 1)[1].strip()
+            if val:
+                return val
+    return None
+
+
+def migrate_guest_assets_to_candidate(db: Session, auth_user: AuthUserORM, candidate: CandidateORM) -> None:
+    """Carry over Guest LLM API keys, Guest resume JSON, and Guest AI Prep assessments to a Candidate."""
+    try:
+        with db.begin_nested():
+            existing_keys = {
+                (k.provider_name, k.api_key)
+                for k in db.query(CandidateLlmApiKeyORM).filter(CandidateLlmApiKeyORM.candidate_id == candidate.id).all()
+            }
+            guest_keys = (
+                db.query(GuestLlmApiKeyORM)
+                .filter(GuestLlmApiKeyORM.authuser_id == auth_user.id)
+                .all()
+            )
+            for gk in guest_keys:
+                if (gk.provider_name, gk.api_key) in existing_keys:
+                    continue
+                db.add(
+                    CandidateLlmApiKeyORM(
+                        candidate_id=candidate.id,
+                        provider_name=gk.provider_name,
+                        api_key=gk.api_key,
+                        model_name=gk.model_name,
+                        created_at=gk.created_at,
+                        updated_at=gk.updated_at,
+                        last_used_at=gk.last_used_at,
+                        voice_enabled=gk.voice_enabled,
+                        is_default=gk.is_default,
+                        status=gk.status,
+                        failure_reason=gk.failure_reason,
+                        failure_code=gk.failure_code,
+                        last_validated_at=gk.last_validated_at,
+                    )
+                )
+    except Exception as mig_err:
+        logger.warning(f"Non-fatal guest-to-candidate LLM key migration note: {mig_err}")
+
+    try:
+        with db.begin_nested():
+            guest_resume = (
+                db.query(GuestResumeORM)
+                .filter(GuestResumeORM.authuser_id == auth_user.id, GuestResumeORM.resume_json.isnot(None))
+                .first()
+            )
+            if guest_resume and guest_resume.resume_json:
+                existing_mktg = (
+                    db.query(CandidateMarketingORM)
+                    .filter(CandidateMarketingORM.candidate_id == candidate.id)
+                    .order_by(CandidateMarketingORM.id.desc())
+                    .first()
+                )
+                if existing_mktg:
+                    if not existing_mktg.candidate_json:
+                        existing_mktg.candidate_json = guest_resume.resume_json
+                else:
+                    db.add(
+                        CandidateMarketingORM(
+                            candidate_id=candidate.id,
+                            start_date=date.today(),
+                            status="active",
+                            email=candidate.email,
+                            candidate_json=guest_resume.resume_json,
+                        )
+                    )
+    except Exception as mig_err:
+        logger.warning(f"Non-fatal guest-to-candidate resume migration note: {mig_err}")
+
+    try:
+        from fapi.ai_prep.models import AiPrepAssessmentORM
+        with db.begin_nested():
+            db.query(AiPrepAssessmentORM).filter(
+                AiPrepAssessmentORM.candidate_id == -int(auth_user.id)
+            ).update({AiPrepAssessmentORM.candidate_id: candidate.id})
+    except Exception as mig_err:
+        logger.warning(f"Non-fatal guest-to-candidate AI Prep migration note: {mig_err}")
+
+
+def ensure_candidate_for_user(
+    db: Session, auth_user: AuthUserORM, auto_complete_enrollment: bool = False
+) -> Optional[CandidateORM]:
+    """Ensure a CandidateORM row exists and is linked for an AuthUser promoted to candidate."""
+    uname = (getattr(auth_user, "uname", None) or "").strip().lower()
+    if not uname:
+        return None
+
+    notes = getattr(auth_user, "notes", None)
+    visa_status = getattr(auth_user, "visa_status", None)
+    if hasattr(visa_status, "value"):
+        visa_status = visa_status.value
+    education_val = _extract_note_value(notes, "Education")
+    experience_val = _extract_note_value(notes, "Experience")
+
+    candidate = (
+        db.query(CandidateORM)
+        .filter(func.lower(CandidateORM.email) == func.lower(uname))
+        .first()
+    )
+    if not candidate:
+        batch_id = _get_default_batch_id(db)
+        candidate = CandidateORM(
+            full_name=(getattr(auth_user, "fullname", None) or uname).strip(),
+            enrolled_date=date.today(),
+            email=uname,
+            phone=getattr(auth_user, "phone", None),
+            status="active",
+            workstatus=visa_status,
+            education=education_val,
+            workexperience=experience_val,
+            address=getattr(auth_user, "address", None),
+            zip_code=getattr(auth_user, "zip", None),
+            notes=notes,
+            batchid=batch_id,
+            agreement="Y" if auto_complete_enrollment else "N",
+            enrollment_status="completed" if auto_complete_enrollment else "not completed",
+        )
+        db.add(candidate)
+        db.flush()
+    elif auto_complete_enrollment:
+        if (candidate.agreement or "N") != "Y":
+            candidate.agreement = "Y"
+        if (getattr(candidate, "enrollment_status", None) or "").lower() != "completed":
+            candidate.enrollment_status = "completed"
+        if not candidate.education and education_val:
+            candidate.education = education_val
+        if not candidate.workexperience and experience_val:
+            candidate.workexperience = experience_val
+
+    migrate_guest_assets_to_candidate(db, auth_user, candidate)
+
+    try:
+        with db.begin_nested():
+            lead = (
+                db.query(LeadORM)
+                .filter(func.lower(LeadORM.email) == func.lower(uname))
+                .first()
+            )
+            if lead:
+                lead.moved_to_candidate = True
+                if (getattr(lead, "status", "") or "").lower().strip() == "guest":
+                    lead.status = "candidate"
+    except Exception as lead_err:
+        logger.warning(f"Non-fatal lead sync note for {uname}: {lead_err}")
+
+    invalidate_cache("candidates")
+    invalidate_cache("metrics")
+    return candidate
+
+
 def create_candidate(candidate_data: dict) -> int:
     # Invalidate candidate and metrics cache
     invalidate_cache("candidates")
@@ -141,10 +314,9 @@ def create_candidate(candidate_data: dict) -> int:
 
         # Set default batch if not provided
         if not candidate_data.get("batchid"):
-            from fapi.utils.batch_utils import get_current_batch
-            current_batch = get_current_batch(db)
-            if current_batch:
-                candidate_data["batchid"] = current_batch.batchid
+            default_batch_id = _get_default_batch_id(db)
+            if default_batch_id is not None:
+                candidate_data["batchid"] = default_batch_id
 
         new_candidate = CandidateORM(**candidate_data)
         db.add(new_candidate)
@@ -163,37 +335,7 @@ def create_candidate(candidate_data: dict) -> int:
                 cur_role_str = str(cur_role).lower().strip() if cur_role else ""
                 if cur_role_str in ("", "guest"):
                     auth_user.role = "candidate"
-                    # Carry over any Guest LLM API keys and AI Prep assessments to the new Candidate ID
-                    try:
-                        guest_keys = (
-                            db.query(GuestLlmApiKeyORM)
-                            .filter(GuestLlmApiKeyORM.authuser_id == auth_user.id)
-                            .all()
-                        )
-                        for gk in guest_keys:
-                            db.add(
-                                CandidateLlmApiKeyORM(
-                                    candidate_id=new_candidate.id,
-                                    provider_name=gk.provider_name,
-                                    api_key=gk.api_key,
-                                    model_name=gk.model_name,
-                                    created_at=gk.created_at,
-                                    updated_at=gk.updated_at,
-                                    last_used_at=gk.last_used_at,
-                                    voice_enabled=gk.voice_enabled,
-                                    is_default=gk.is_default,
-                                    status=gk.status,
-                                    failure_reason=gk.failure_reason,
-                                    failure_code=gk.failure_code,
-                                    last_validated_at=gk.last_validated_at,
-                                )
-                            )
-                        from fapi.ai_prep.models import AiPrepAssessmentORM
-                        db.query(AiPrepAssessmentORM).filter(
-                            AiPrepAssessmentORM.candidate_id == -int(auth_user.id)
-                        ).update({AiPrepAssessmentORM.candidate_id: new_candidate.id})
-                    except Exception as mig_err:
-                        logger.warning(f"Non-fatal guest-to-candidate AI Prep migration note: {mig_err}")
+                    migrate_guest_assets_to_candidate(db, auth_user, new_candidate)
                 cand_status = str(getattr(new_candidate, "status", "") or "").lower().strip()
                 if cand_status in ("active", "closed"):
                     auth_user.status = "active"

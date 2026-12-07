@@ -488,3 +488,182 @@ class TestGuestAccessControl:
         assert del_resp.status_code == 200
         assert del_resp.json()["deleted"] is True
         assert db_session.query(GuestResumeORM).filter(GuestResumeORM.authuser_id == guest_user.id).first() is None
+
+    def test_admin_guest_to_candidate_upgrade_creates_linked_candidate_and_preserves_assets(
+        self, client, admin_user, guest_user, db_session
+    ):
+        """
+        Admin upgrading a Guest -> Candidate must create/link CandidateORM without fake PII,
+        auto-mark enrollment completed using real Guest fields/notes, sync LeadORM, migrate
+        LLM keys / resume / AI Prep assessments, and work with the existing Guest JWT.
+        """
+        import uuid
+        from datetime import datetime, timedelta, timezone
+        from jose import jwt
+        from sqlalchemy import func
+        from fapi.core.config import ALGORITHM, SECRET_KEY
+        from fapi.ai_prep.models import AiPrepAssessmentORM
+        from fapi.db.models import (
+            Batch,
+            CandidateLlmApiKeyORM,
+            CandidateORM,
+            GuestLlmApiKeyORM,
+            GuestResumeORM,
+            LeadORM,
+        )
+
+        # Populate realistic guest metadata + lead + assets before promotion
+        guest_user.fullname = "Guest Upgrade User"
+        guest_user.phone = "555-010-2030"
+        guest_user.address = "100 Main St"
+        guest_user.zip = "95054"
+        guest_user.visa_status = "H1B"
+        guest_user.notes = "Experience: IT; Education: Bachelor's Degree"
+        db_session.commit()
+        db_session.refresh(guest_user)
+
+        batch = Batch(batchname="QA Batch", subject="ML")
+        db_session.add(batch)
+
+        lead = LeadORM(
+            full_name="Guest Upgrade User",
+            email=guest_user.uname.upper(),
+            phone="555-010-2030",
+            status="Open",
+            moved_to_candidate=False,
+        )
+        db_session.add(lead)
+
+        guest_key = GuestLlmApiKeyORM(
+            authuser_id=guest_user.id,
+            provider_name="openai",
+            api_key="sk-guest-upgrade-key",  # pragma: allowlist secret
+            model_name="gpt-4o-mini",
+            is_default=True,
+            status="active",
+        )
+        db_session.add(guest_key)
+
+        guest_resume = GuestResumeORM(
+            authuser_id=guest_user.id,
+            resume_filename="guest_upgrade_resume.docx",
+            resume_json={
+                "basics": {
+                    "name": "Guest Upgrade User",
+                    "email": guest_user.uname,
+                    "summary": "Backend engineer",
+                }
+            },
+        )
+        db_session.add(guest_resume)
+
+        guest_assessment = AiPrepAssessmentORM(
+            assessment_uuid=str(uuid.uuid4()),
+            candidate_id=-guest_user.id,
+            assessment_type="INTRO",
+            media_type="VIDEO",
+            status="COMPLETED",
+        )
+        db_session.add(guest_assessment)
+        db_session.commit()
+
+        # Issue an existing Guest JWT before upgrade (matching /api/login token structure: sub=uname)
+        guest_token = jwt.encode(
+            {
+                "sub": guest_user.uname,
+                "user_id": guest_user.id,
+                "role": "guest",
+                "is_admin": False,
+                "exp": datetime.now(timezone.utc) + timedelta(minutes=30),
+            },
+            SECRET_KEY,
+            algorithm=ALGORITHM,
+        )
+        existing_guest_headers = _auth_headers(guest_token)
+        admin_headers = _auth_headers(
+            jwt.encode(
+                {
+                    "sub": admin_user.uname,
+                    "user_id": admin_user.id,
+                    "role": "admin",
+                    "is_admin": True,
+                    "exp": datetime.now(timezone.utc) + timedelta(minutes=30),
+                },
+                SECRET_KEY,
+                algorithm=ALGORITHM,
+            )
+        )
+
+        upgrade_resp = client.put(
+            f"/api/user/{guest_user.id}",
+            headers=admin_headers,
+            json={"role": "candidate"},
+        )
+        assert upgrade_resp.status_code == 200, upgrade_resp.text
+
+        db_session.expire_all()
+        candidate = (
+            db_session.query(CandidateORM)
+            .filter(func.lower(CandidateORM.email) == guest_user.uname.lower())
+            .first()
+        )
+        assert candidate is not None
+        assert candidate.agreement == "Y"
+        assert candidate.enrollment_status == "completed"
+        assert candidate.education == "Bachelor's Degree"
+        assert candidate.workexperience == "IT"
+        assert candidate.address == "100 Main St"
+        assert candidate.zip_code == "95054"
+        assert candidate.dob is None
+        assert candidate.emergcontactname is None
+
+        refreshed_lead = db_session.query(LeadORM).filter(LeadORM.id == lead.id).first()
+        assert refreshed_lead.moved_to_candidate is True
+
+        migrated_keys = (
+            db_session.query(CandidateLlmApiKeyORM)
+            .filter(CandidateLlmApiKeyORM.candidate_id == candidate.id)
+            .all()
+        )
+        assert any(k.api_key == "sk-guest-upgrade-key" for k in migrated_keys)
+
+        migrated_assessment = (
+            db_session.query(AiPrepAssessmentORM)
+            .filter(AiPrepAssessmentORM.assessment_uuid == guest_assessment.assessment_uuid)
+            .first()
+        )
+        assert migrated_assessment is not None
+        assert migrated_assessment.candidate_id == candidate.id
+
+        # Same pre-upgrade Guest JWT works seamlessly without logout/re-login
+        role_resp = client.get("/api/user_role", headers=existing_guest_headers)
+        assert role_resp.status_code == 200, role_resp.text
+        assert role_resp.json()["role"] == "candidate"
+
+        dash_resp = client.get("/api/user_dashboard", headers=existing_guest_headers)
+        assert dash_resp.status_code == 200, dash_resp.text
+        assert dash_resp.json()["candidate_id"] == candidate.id
+
+        profile_resp = client.get(f"/api/candidates/{candidate.id}/profile", headers=existing_guest_headers)
+        assert profile_resp.status_code == 200, profile_resp.text
+        profile_data = profile_resp.json()
+        assert profile_data["enrollment"]["agreement"] == "Y"
+        assert profile_data["enrollment"]["enrollment_status"] == "completed"
+
+        setup_resp = client.post(
+            "/api/setup/init-and-summary",
+            headers=existing_guest_headers,
+            json={"prep_token": f"guest-{guest_user.id}", "candidate_email": guest_user.uname},
+        )
+        assert setup_resp.status_code == 200, setup_resp.text
+
+        summary_resp = client.get(
+            f"/api/setup/summary?session_id=guest-{guest_user.id}",
+            headers=existing_guest_headers,
+        )
+        assert summary_resp.status_code == 200, summary_resp.text
+        assert summary_resp.json()["candidate_email"] == guest_user.uname
+
+        coderpad_resp = client.get("/api/coderpad/questions", headers=existing_guest_headers)
+        assert coderpad_resp.status_code == 200, coderpad_resp.text
+

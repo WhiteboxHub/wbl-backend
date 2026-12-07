@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from fapi.utils.auth_dependencies import get_current_user
 from fapi.db.models import AuthUserORM, CandidateORM
@@ -15,7 +16,8 @@ def read_user_dashboard(
     db: Session = Depends(get_db),
     credentials: HTTPAuthorizationCredentials = Security(security),
 ):
-    candidate = db.query(CandidateORM).filter(CandidateORM.email == current_user.uname).first()
+    uname = (current_user.uname or "").strip()
+    candidate = db.query(CandidateORM).filter(func.lower(CandidateORM.email) == func.lower(uname)).first() if uname else None
     
     return {
         "id": current_user.id,

@@ -916,12 +916,12 @@ def _resolve_session(db, data: SetupInit, current_user=None) -> Union[int, str]:
             if int(data.candidate_id) != actor_id:
                 raise HTTPException(status_code=403, detail="Not authorized to access another candidate's session.")
 
-    if data.prep_token:
-        result = db.query(CandidateMarketingORM.id).filter(CandidateMarketingORM.id == int(data.prep_token)).first()
+    if data.prep_token and str(data.prep_token).strip().isdigit():
+        result = db.query(CandidateMarketingORM.id).filter(CandidateMarketingORM.id == int(str(data.prep_token).strip())).first()
         if result:
             return result[0]
-    if data.marketing_id:
-        result = db.query(CandidateMarketingORM.id).filter(CandidateMarketingORM.id == int(data.marketing_id)).first()
+    if data.marketing_id and str(data.marketing_id).strip().isdigit():
+        result = db.query(CandidateMarketingORM.id).filter(CandidateMarketingORM.id == int(str(data.marketing_id).strip())).first()
         if result:
             return result[0]
     candidate_id = None
@@ -948,6 +948,26 @@ def _resolve_session(db, data: SetupInit, current_user=None) -> Union[int, str]:
 
 def _upsert_eval_login(db, marketing_id: Union[int, str]):
     pass
+
+
+def _resolve_marketing_id_from_session_id(db, session_id: str, current_user=None) -> int:
+    """Resolve a setup session_id to CandidateMarketingORM.id, tolerating stale guest-<user.id> tokens after upgrade."""
+    sid_str = str(session_id or "").strip()
+    if sid_str.isdigit():
+        return int(sid_str)
+    if current_user is not None and sid_str == f"guest-{getattr(current_user, 'id', None)}":
+        cand_id = _get_candidate_id(db, current_user.uname)
+        if cand_id:
+            own_cm = (
+                db.query(CandidateMarketingORM.id)
+                .filter(CandidateMarketingORM.candidate_id == cand_id)
+                .order_by(CandidateMarketingORM.id.desc())
+                .first()
+            )
+            if own_cm:
+                return own_cm.id
+        raise HTTPException(status_code=404, detail="Setup session not initialized yet")
+    raise HTTPException(status_code=404, detail="Invalid session ID")
 
 
 def get_resume_summary_logic(session_id: str, db, current_user=None):
@@ -997,7 +1017,7 @@ def get_resume_summary_logic(session_id: str, db, current_user=None):
                     "has_binary_resume": has_resume,
                 }
 
-        marketing_id = int(session_id)
+        marketing_id = _resolve_marketing_id_from_session_id(db, session_id, current_user=current_user)
         if current_user is not None and not _is_privileged_user(current_user):
             cand_id = _get_candidate_id(db, current_user.uname)
             own_row = db.query(CandidateMarketingORM.id).filter(
@@ -1105,14 +1125,16 @@ async def sync_from_wbl_logic(data: SyncFromWblRequest, db, current_user=None):
                 "candidate_email": getattr(user_obj, "uname", "") or "",
             }
 
-    resume = fetch_resume_raw(db, session_id)
-    if not resume:
-        raise HTTPException(status_code=400, detail="Setup not completed yet")
     needs_extraction = False
     name = "Candidate"
     email = ""
     try:
-        candidate_id = int(session_id)
+        resolved_marketing_id = _resolve_marketing_id_from_session_id(db, session_id, current_user=current_user)
+        session_id = str(resolved_marketing_id)
+        resume = fetch_resume_raw(db, session_id)
+        if not resume:
+            raise HTTPException(status_code=400, detail="Setup not completed yet")
+        candidate_id = resolved_marketing_id
         result = db.query(AiPrepToolProjectContextORM.id).filter(AiPrepToolProjectContextORM.user_id == str(candidate_id)).first()
         needs_extraction = not result
         res = db.query(
@@ -1126,6 +1148,8 @@ async def sync_from_wbl_logic(data: SyncFromWblRequest, db, current_user=None):
             if row.get("name"):
                 name = row["name"]
             email = row.get("email") or ""
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     if needs_extraction:

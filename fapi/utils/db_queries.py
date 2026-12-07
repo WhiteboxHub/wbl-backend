@@ -1,14 +1,15 @@
 # fapi/utils/db_queries.py
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from fapi.utils.auth_utils import hash_password
 from fapi.db.models import AuthUserORM, CandidateORM
 from fapi.db.database import SessionLocal
 def get_user_by_username(db: Session, uname: str):
-    return db.query(AuthUserORM).filter(AuthUserORM.uname == uname).first()
+    return db.query(AuthUserORM).filter(func.lower(AuthUserORM.uname) == func.lower(uname)).first()
 
 def fetch_candidate_id_and_status_by_email(db: Session, email: str):
     """Return the ``candidate`` table row id (PK) and status where ``candidate.email`` matches (typically same as authuser.uname)."""
-    return db.query(CandidateORM.id.label("candidateid"), CandidateORM.status).filter(CandidateORM.email == email).first()
+    return db.query(CandidateORM.id.label("candidateid"), CandidateORM.status).filter(func.lower(CandidateORM.email) == func.lower(email)).first()
 
 
 def get_user_by_username_sync(uname: str):

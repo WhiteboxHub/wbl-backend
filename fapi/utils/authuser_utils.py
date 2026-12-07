@@ -98,6 +98,15 @@ def update_user(db: Session, user_id: int, user: AuthUserUpdate):
     if old_role is not None:
         old_role = str(old_role).lower().strip()
 
+    if "role" in update_data and update_data["role"] is not None:
+        rv = update_data["role"]
+        rv = rv.value if hasattr(rv, "value") else rv
+        update_data["role"] = str(rv).lower().strip()
+    if "status" in update_data and update_data["status"] is not None:
+        sv = update_data["status"]
+        sv = sv.value if hasattr(sv, "value") else sv
+        update_data["status"] = str(sv).lower().strip()
+
     for key, value in update_data.items():
         setattr(db_user, key, value)
 
@@ -136,10 +145,20 @@ def update_user(db: Session, user_id: int, user: AuthUserUpdate):
             )
             db.add(new_employee)
 
+    effective_role = role_val if role_val is not None else old_role
+    if effective_role == "candidate" and db_user.uname:
+        from fapi.utils.candidate_utils import ensure_candidate_for_user
+        ensure_candidate_for_user(db, db_user, auto_complete_enrollment=(old_role == "guest"))
+
     db_user.lastmoddatetime = datetime.utcnow()
 
     db.commit()
     db.refresh(db_user)
+    try:
+        from fapi.auth import cache as auth_mem_cache
+        auth_mem_cache.pop(db_user.uname, None)
+    except Exception:
+        pass
     return clean_dates(db_user)
 
 

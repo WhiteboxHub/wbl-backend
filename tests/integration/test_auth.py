@@ -176,3 +176,35 @@ def test_signup_rejects_non_guest_roles(client, mocker):
             },
         )
         assert res.status_code == 400
+
+
+def test_signup_succeeds_even_when_email_sending_fails(client, db_session, mocker):
+    """Outbound SMTP errors in background registration emails must not fail /api/signup."""
+    from fastapi import HTTPException
+    from fapi.db.models import AuthUserORM
+
+    mocker.patch("fapi.api.routes.register.verify_recaptcha_token", return_value=True)
+    email_mock = mocker.patch(
+        "fapi.api.routes.register.send_email_to_user",
+        side_effect=HTTPException(status_code=500, detail="Error while sending registration emails: Connection refused"),
+    )
+
+    email = "smtp_fail_signup@example.com"
+    res = client.post(
+        "/api/signup",
+        json={
+            "uname": email,
+            "passwd": "Password1!",
+            "fullname": "SMTP Resilient User",
+            "phone": "555-010-9988",
+            "recaptcha_token": "dummy_token",
+        },
+    )
+    assert res.status_code == 200, res.text
+    assert email_mock.called
+
+    created_user = db_session.query(AuthUserORM).filter(AuthUserORM.uname == email).first()
+    assert created_user is not None
+    assert created_user.role == "guest"
+    assert created_user.status == "active"
+
