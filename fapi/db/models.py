@@ -385,6 +385,53 @@ class CandidateLlmApiKeyORM(Base):
     last_validated_at = Column(DateTime, nullable=True)
 
 
+class GuestResumeORM(Base):
+    """Per-user resume JSON and metadata stored securely for authenticated Guest accounts."""
+
+    __tablename__ = "guest_resumes"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    authuser_id = Column(
+        Integer,
+        ForeignKey("authuser.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    resume_filename = Column(String(255), nullable=True)
+    resume_json = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+class GuestLlmApiKeyORM(Base):
+    """LLM API keys stored securely for authenticated Guest accounts (scoped to authuser.id)."""
+
+    __tablename__ = "guest_llm_api_keys"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    authuser_id = Column(
+        Integer,
+        ForeignKey("authuser.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    provider_name = Column(String(100), nullable=False)
+    api_key = Column(Text, nullable=False)
+    model_name = Column(String(200), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
+    last_used_at = Column(DateTime, nullable=True)
+    voice_enabled = Column(Boolean, nullable=False, default=False)
+    is_default = Column(Boolean, nullable=False, default=False)
+    status = Column(String(50), nullable=False, server_default="inactive")
+    failure_reason = Column(Text, nullable=True)
+    failure_code = Column(String(100), nullable=True)
+    last_validated_at = Column(DateTime, nullable=True)
+
+
 # # -------------------------------------- Candidate Interview -------------------------------
 
 

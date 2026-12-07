@@ -9,6 +9,7 @@ import shutil
 from fastapi import APIRouter, Query, Path, HTTPException, Depends, Security, File, UploadFile, Form
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fapi.utils.auth_dependencies import get_current_user, User
+from fapi.utils.permission_gate import block_guest_access
 from sqlalchemy.orm import Session
 from typing import Optional, Dict, Any, List
 from datetime import date
@@ -42,7 +43,11 @@ from fapi.utils.google_drive_utils import create_drive_folder, upload_to_drive
 from fapi.utils.email_utils import send_consolidated_onboarding_email
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/candidates", tags=["Candidate Dashboard"])
+router = APIRouter(
+    prefix="/candidates",
+    tags=["Candidate Dashboard"],
+    dependencies=[Depends(block_guest_access)],
+)
 security = HTTPBearer()
 
 

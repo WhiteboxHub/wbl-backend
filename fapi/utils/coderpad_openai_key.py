@@ -16,9 +16,39 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
-from fapi.db.models import AuthUserORM, CandidateLlmApiKeyORM
+from fapi.db.models import AuthUserORM, CandidateLlmApiKeyORM, GuestLlmApiKeyORM
 from fapi.utils.db_queries import fetch_candidate_id_and_status_by_email
 from fapi.utils.encryption_utils import decrypt_api_key, encrypt_api_key
+
+
+def _llm_model_and_owner(owner_id: int):
+    """Return (ORM class, owner FK column, positive key id) for candidate (>0) or guest (<0)."""
+    if owner_id < 0:
+        return GuestLlmApiKeyORM, GuestLlmApiKeyORM.authuser_id, -int(owner_id)
+    return CandidateLlmApiKeyORM, CandidateLlmApiKeyORM.candidate_id, int(owner_id)
+
+
+def _owner_field_name(owner_id: int) -> str:
+    return "authuser_id" if owner_id < 0 else "candidate_id"
+
+
+def _is_guest_user(current_user: AuthUserORM) -> bool:
+    role = getattr(current_user, "role", None)
+    if hasattr(role, "value"):
+        role = role.value
+    return str(role or "").lower().strip() == "guest"
+
+
+def _optional_owner_id_for_user(db: Session, current_user: AuthUserORM) -> Optional[int]:
+    """Return +candidate.id for candidates, or -authuser.id for authenticated guests."""
+    uname = (getattr(current_user, "uname", None) or "").strip()
+    if uname:
+        row = fetch_candidate_id_and_status_by_email(db, uname)
+        if row and row.candidateid is not None:
+            return int(row.candidateid)
+    if _is_guest_user(current_user) and getattr(current_user, "id", None) is not None:
+        return -int(current_user.id)
+    return None
 
 CODERPAD_MISSING_OPENAI_KEY_MSG = (
     "No OpenAI API key available. Add an OpenAI key under My LLM keys and set it as "
@@ -53,11 +83,12 @@ def _provider_is_openai(provider_name: Optional[str]) -> bool:
 def _keys_for_candidate_id(
     db: Session,
     candidate_id: int,
-) -> List[CandidateLlmApiKeyORM]:
+) -> List[Any]:
+    model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
     return (
-        db.query(CandidateLlmApiKeyORM)
-        .filter(CandidateLlmApiKeyORM.candidate_id == candidate_id)
-        .order_by(CandidateLlmApiKeyORM.id.desc())
+        db.query(model_cls)
+        .filter(owner_col == raw_id)
+        .order_by(model_cls.id.desc())
         .all()
     )
 
@@ -109,16 +140,17 @@ def ensure_default_llm_key_for_candidate(
 def _default_llm_key_row(
     db: Session,
     candidate_id: int,
-) -> Optional[CandidateLlmApiKeyORM]:
+) -> Optional[Any]:
     """Row marked default, or the only key when exactly one exists."""
-    if _llm_has_column(db, "is_default"):
+    model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
+    if candidate_id < 0 or _llm_has_column(db, "is_default"):
         r = (
-            db.query(CandidateLlmApiKeyORM)
+            db.query(model_cls)
             .filter(
-                CandidateLlmApiKeyORM.candidate_id == candidate_id,
-                CandidateLlmApiKeyORM.is_default.is_(True),
+                owner_col == raw_id,
+                model_cls.is_default.is_(True),
             )
-            .order_by(CandidateLlmApiKeyORM.id.desc())
+            .order_by(model_cls.id.desc())
             .first()
         )
         if r:
@@ -167,25 +199,22 @@ def openai_key_db_preview_for_user(
     db: Session,
     current_user: AuthUserORM,
 ) -> tuple[bool, Optional[str], Optional[int]]:
-    """Whether an OpenAI key row exists for ``candidate.id``, masked hint, and row id."""
-    uname = (getattr(current_user, "uname", None) or "").strip()
-    if not uname:
+    """Whether an OpenAI key row exists for the authenticated user, masked hint, and row id."""
+    candidate_id = _optional_owner_id_for_user(db, current_user)
+    if candidate_id is None:
         return False, None, None
-    cand = fetch_candidate_id_and_status_by_email(db, uname)
-    if not cand or cand.candidateid is None:
-        return False, None, None
-    candidate_id = int(cand.candidateid)
     ensure_default_llm_key_for_candidate(db, candidate_id, commit=True)
     default_row = _default_llm_key_row(db, candidate_id)
     r = default_row
     if r and not _provider_is_openai(r.provider_name):
+        model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
         r = (
-            db.query(CandidateLlmApiKeyORM)
+            db.query(model_cls)
             .filter(
-                CandidateLlmApiKeyORM.candidate_id == candidate_id,
-                func.lower(CandidateLlmApiKeyORM.provider_name) == "openai",
+                owner_col == raw_id,
+                func.lower(model_cls.provider_name) == "openai",
             )
-            .order_by(CandidateLlmApiKeyORM.id.desc())
+            .order_by(model_cls.id.desc())
             .first()
         )
     if not r:
@@ -197,25 +226,19 @@ def openai_key_db_preview_for_user(
 
 
 def get_stored_openai_key_for_owner(db: Session, current_user: AuthUserORM) -> Optional[str]:
-    """Full OpenAI API key from ``candidate_llm_api_keys`` for this user's ``candidate.id``."""
-    uname = (getattr(current_user, "uname", None) or "").strip()
-    if not uname:
+    """Full OpenAI API key from stored keys for the authenticated candidate or guest."""
+    owner_id = _optional_owner_id_for_user(db, current_user)
+    if owner_id is None:
         return None
-    row = fetch_candidate_id_and_status_by_email(db, uname)
-    if not row or row.candidateid is None:
-        return None
-    return _openai_key_for_candidate_id(db, int(row.candidateid))
+    return _openai_key_for_candidate_id(db, owner_id)
 
 
 def candidate_has_openai_key_in_db(db: Session, current_user: AuthUserORM) -> bool:
-    """True if ``candidate_llm_api_keys`` has a non-empty OpenAI row for this user's ``candidate.id``."""
-    uname = (getattr(current_user, "uname", None) or "").strip()
-    if not uname:
+    """True if the authenticated candidate or guest has a non-empty OpenAI key stored."""
+    owner_id = _optional_owner_id_for_user(db, current_user)
+    if owner_id is None:
         return False
-    row = fetch_candidate_id_and_status_by_email(db, uname)
-    if not row or row.candidateid is None:
-        return False
-    raw = _openai_key_for_candidate_id(db, int(row.candidateid))
+    raw = _openai_key_for_candidate_id(db, owner_id)
     return bool(raw and str(raw).strip())
 
 
@@ -296,6 +319,14 @@ def _default_flags_for_keys(
 ) -> Dict[int, bool]:
     if not key_ids:
         return {}
+    if candidate_id < 0:
+        rows = (
+            db.query(GuestLlmApiKeyORM.id, GuestLlmApiKeyORM.is_default)
+            .filter(GuestLlmApiKeyORM.authuser_id == -int(candidate_id))
+            .all()
+        )
+        wanted = {int(i) for i in key_ids}
+        return {int(r[0]): bool(r[1]) for r in rows if int(r[0]) in wanted}
     if not _llm_has_column(db, "is_default"):
         return {key_ids[0]: True} if key_ids else {}
     try:
@@ -316,6 +347,16 @@ def _default_flags_for_keys(
 
 
 def _has_default_key(db: Session, candidate_id: int) -> bool:
+    if candidate_id < 0:
+        return (
+            db.query(GuestLlmApiKeyORM.id)
+            .filter(
+                GuestLlmApiKeyORM.authuser_id == -int(candidate_id),
+                GuestLlmApiKeyORM.is_default.is_(True),
+            )
+            .first()
+            is not None
+        )
     if not _llm_has_column(db, "is_default"):
         return False
     try:
@@ -340,7 +381,18 @@ def _set_default_key_for_candidate(
     candidate_id: int,
     key_id: int,
 ) -> None:
-    """Mark one row as default and clear default on all other keys for this candidate."""
+    """Mark one row as default and clear default on all other keys for this candidate or guest."""
+    if candidate_id < 0:
+        raw_id = -int(candidate_id)
+        db.query(GuestLlmApiKeyORM).filter(
+            GuestLlmApiKeyORM.authuser_id == raw_id,
+            GuestLlmApiKeyORM.id != key_id,
+        ).update({GuestLlmApiKeyORM.is_default: False})
+        db.query(GuestLlmApiKeyORM).filter(
+            GuestLlmApiKeyORM.authuser_id == raw_id,
+            GuestLlmApiKeyORM.id == key_id,
+        ).update({GuestLlmApiKeyORM.is_default: True})
+        return
     if not _llm_has_column(db, "is_default"):
         return
     try:
@@ -372,6 +424,16 @@ def _is_key_default(db: Session, candidate_id: int, key_id: int) -> bool:
     rows = _keys_for_candidate_id(db, candidate_id)
     if len(rows) == 1:
         return int(rows[0].id) == key_id
+    if candidate_id < 0:
+        row = (
+            db.query(GuestLlmApiKeyORM.is_default)
+            .filter(
+                GuestLlmApiKeyORM.authuser_id == -int(candidate_id),
+                GuestLlmApiKeyORM.id == key_id,
+            )
+            .first()
+        )
+        return bool(row[0]) if row else False
     if not _llm_has_column(db, "is_default"):
         return False
     try:
@@ -403,6 +465,8 @@ def _sync_voice_enabled_to_api_keys(
     voice_enabled: bool,
 ) -> None:
     """Keep ``candidate_api_keys.voice_enabled`` aligned when that row exists."""
+    if candidate_id < 0:
+        return
     p = (provider_name or "OpenAI").strip()
     try:
         db.execute(
@@ -468,16 +532,17 @@ def _find_key_row_for_provider(
     provider_name: str,
     *,
     exclude_key_id: Optional[int] = None,
-) -> Optional[CandidateLlmApiKeyORM]:
-    """Latest row for this candidate + provider (canonical name), optionally excluding one id."""
+) -> Optional[Any]:
+    """Latest row for this owner + provider (canonical name), optionally excluding one id."""
     provider = normalize_llm_provider_name(provider_name)
-    q = db.query(CandidateLlmApiKeyORM).filter(
-        CandidateLlmApiKeyORM.candidate_id == candidate_id,
-        func.lower(CandidateLlmApiKeyORM.provider_name) == provider.lower(),
+    model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
+    q = db.query(model_cls).filter(
+        owner_col == raw_id,
+        func.lower(model_cls.provider_name) == provider.lower(),
     )
     if exclude_key_id is not None:
-        q = q.filter(CandidateLlmApiKeyORM.id != exclude_key_id)
-    return q.order_by(CandidateLlmApiKeyORM.id.desc()).first()
+        q = q.filter(model_cls.id != exclude_key_id)
+    return q.order_by(model_cls.id.desc()).first()
 
 
 def create_candidate_llm_key_to_db(
@@ -502,32 +567,40 @@ def create_candidate_llm_key_to_db(
 
     provider = normalize_llm_provider_name(detected_prov)
     candidate_id = _candidate_id_for_user(db, current_user)
+    model_cls, _, raw_id = _llm_model_and_owner(candidate_id)
+    owner_field = _owner_field_name(candidate_id)
+    is_guest = candidate_id < 0
     m = (detected_model or _default_model_for_provider(provider)).strip()
     ve = bool(voice_enabled)
     encrypted_key = encrypt_api_key(key)
     row_kwargs: Dict[str, Any] = {
-        "candidate_id": candidate_id,
+        owner_field: raw_id,
         "provider_name": provider,
         "api_key": encrypted_key,
         "model_name": m,
     }
-    if _llm_has_column(db, "voice_enabled"):
+    if is_guest or _llm_has_column(db, "voice_enabled"):
         row_kwargs["voice_enabled"] = ve
-    if _llm_has_column(db, "created_at"):
+    if is_guest or _llm_has_column(db, "created_at"):
         row_kwargs["created_at"] = datetime.now(timezone.utc)
-    if _llm_has_column(db, "status"):
+    if is_guest or _llm_has_column(db, "status"):
         row_kwargs["status"] = val_status
         row_kwargs["failure_reason"] = val_msg if val_status != "active" else None
         row_kwargs["last_validated_at"] = datetime.now(timezone.utc)
-    if _llm_has_column(db, "is_default"):
+    if is_guest or _llm_has_column(db, "is_default"):
         row_kwargs["is_default"] = False
-    row = CandidateLlmApiKeyORM(**row_kwargs)
+    row = model_cls(**row_kwargs)
     db.add(row)
     db.flush()
     row_id = int(row.id)
     _sync_voice_enabled_to_api_keys(db, candidate_id, provider, ve)
     db.commit()
     ensure_default_llm_key_for_candidate(db, candidate_id, commit=True)
+    try:
+        from fapi.core.cache import invalidate_cache
+        invalidate_cache("aiprep")
+    except Exception:
+        pass
     return row_id
 
 
@@ -542,11 +615,13 @@ def update_candidate_llm_key_to_db(
 ) -> None:
     """Update an existing LLM key row (API key optional — keeps current when omitted)."""
     candidate_id = _candidate_id_for_user(db, current_user)
+    model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
+    is_guest = candidate_id < 0
     r = (
-        db.query(CandidateLlmApiKeyORM)
+        db.query(model_cls)
         .filter(
-            CandidateLlmApiKeyORM.id == key_id,
-            CandidateLlmApiKeyORM.candidate_id == candidate_id,
+            model_cls.id == key_id,
+            owner_col == raw_id,
         )
         .first()
     )
@@ -572,7 +647,7 @@ def update_candidate_llm_key_to_db(
             provider = normalize_llm_provider_name(detection["detected_provider"])
         if not model_name and detection.get("default_model"):
             m = detection["default_model"]
-        if _llm_has_column(db, "status"):
+        if is_guest or _llm_has_column(db, "status"):
             r.status = detection.get("status", "inactive")
             r.failure_reason = detection.get("message") if r.status != "active" else None
             r.last_validated_at = datetime.now(timezone.utc)
@@ -581,7 +656,7 @@ def update_candidate_llm_key_to_db(
 
     r.provider_name = provider
     r.model_name = m
-    if _llm_has_column(db, "voice_enabled"):
+    if is_guest or _llm_has_column(db, "voice_enabled"):
         r.voice_enabled = bool(voice_enabled)
     _sync_voice_enabled_to_api_keys(db, candidate_id, provider, bool(voice_enabled))
     db.commit()
@@ -622,13 +697,13 @@ def save_candidate_openai_key_to_db(
 
 
 def _candidate_id_for_user(db: Session, current_user: AuthUserORM) -> int:
-    uname = (getattr(current_user, "uname", None) or "").strip()
-    if not uname:
-        raise LookupError("User session has no username")
-    row = fetch_candidate_id_and_status_by_email(db, uname)
-    if not row or row.candidateid is None:
+    owner_id = _optional_owner_id_for_user(db, current_user)
+    if owner_id is None:
+        uname = (getattr(current_user, "uname", None) or "").strip()
+        if not uname:
+            raise LookupError("User session has no username")
         raise LookupError("No candidate profile linked to this account")
-    return int(row.candidateid)
+    return owner_id
 
 
 def _plaintext_api_key(raw: str) -> str:
@@ -657,13 +732,14 @@ def get_stored_key_for_candidate_provider(
     provider_name: str,
 ) -> Optional[str]:
     p = (provider_name or "").strip().lower()
+    model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
     r = (
-        db.query(CandidateLlmApiKeyORM)
+        db.query(model_cls)
         .filter(
-            CandidateLlmApiKeyORM.candidate_id == candidate_id,
-            func.lower(CandidateLlmApiKeyORM.provider_name) == p,
+            owner_col == raw_id,
+            func.lower(model_cls.provider_name) == p,
         )
-        .order_by(CandidateLlmApiKeyORM.id.desc())
+        .order_by(model_cls.id.desc())
         .first()
     )
     if not r:
@@ -677,13 +753,14 @@ def get_stored_key_for_validation(
     key_id: int,
     provider_name: str,
 ) -> Optional[str]:
-    """Resolve secret from ``candidate_llm_api_keys`` by id, then provider name."""
+    """Resolve secret from stored LLM keys by id, then provider name."""
+    model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
     if key_id > 0:
         r = (
-            db.query(CandidateLlmApiKeyORM)
+            db.query(model_cls)
             .filter(
-                CandidateLlmApiKeyORM.id == key_id,
-                CandidateLlmApiKeyORM.candidate_id == candidate_id,
+                model_cls.id == key_id,
+                owner_col == raw_id,
             )
             .first()
         )
@@ -699,15 +776,14 @@ def list_candidate_llm_keys_for_user(
     current_user: AuthUserORM,
 ) -> List[Dict[str, Any]]:
     """
-    Masked rows from ``candidate_llm_api_keys`` where ``candidate_id`` matches
-    ``candidate.id`` for the authenticated user's email (``authuser.uname``).
+    Masked rows from candidate_llm_api_keys or guest_llm_api_keys for the authenticated user.
     """
     candidate_id = _candidate_id_for_user(db, current_user)
-    api_keys_voice = _voice_enabled_by_provider_from_api_keys(db, candidate_id)
+    api_keys_voice = {} if candidate_id < 0 else _voice_enabled_by_provider_from_api_keys(db, candidate_id)
     ensure_default_llm_key_for_candidate(db, candidate_id, commit=True)
     rows = _keys_for_candidate_id(db, candidate_id)
     key_ids = [int(r.id) for r in rows]
-    if _llm_has_column(db, "is_default"):
+    if candidate_id < 0 or _llm_has_column(db, "is_default"):
         default_by_id = {int(r.id): bool(r.is_default) for r in rows}
     elif rows and len(rows) == 1:
         default_by_id = {key_ids[0]: True}
@@ -728,7 +804,7 @@ def list_candidate_llm_keys_for_user(
                 "api_key": None,
                 "model_name": r.model_name,
                 "entry_date": entry,
-                "voice_enabled": _resolve_voice_enabled(r, api_keys_voice),
+                "voice_enabled": bool(r.voice_enabled) if candidate_id < 0 else _resolve_voice_enabled(r, api_keys_voice),
                 "is_default": bool(default_by_id.get(rid, False)),
                 "validation_status": getattr(r, "status", None) or "inactive",
                 "validation_message": getattr(r, "failure_reason", None),
@@ -744,11 +820,12 @@ def reveal_candidate_llm_key_by_id(
     key_id: int,
 ) -> str:
     candidate_id = _candidate_id_for_user(db, current_user)
+    model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
     r = (
-        db.query(CandidateLlmApiKeyORM)
+        db.query(model_cls)
         .filter(
-            CandidateLlmApiKeyORM.id == key_id,
-            CandidateLlmApiKeyORM.candidate_id == candidate_id,
+            model_cls.id == key_id,
+            owner_col == raw_id,
         )
         .first()
     )
@@ -766,20 +843,21 @@ def update_candidate_llm_key_voice_enabled(
     key_id: int,
     voice_enabled: bool,
 ) -> None:
-    """Update ``voice_enabled`` on ``candidate_llm_api_keys`` and sync ``candidate_api_keys``."""
+    """Update ``voice_enabled`` on stored LLM key and sync ``candidate_api_keys`` for candidates."""
     candidate_id = _candidate_id_for_user(db, current_user)
+    model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
     r = (
-        db.query(CandidateLlmApiKeyORM)
+        db.query(model_cls)
         .filter(
-            CandidateLlmApiKeyORM.id == key_id,
-            CandidateLlmApiKeyORM.candidate_id == candidate_id,
+            model_cls.id == key_id,
+            owner_col == raw_id,
         )
         .first()
     )
     if not r:
         raise LookupError("Key not found")
     ve = bool(voice_enabled)
-    if _llm_has_column(db, "voice_enabled"):
+    if candidate_id < 0 or _llm_has_column(db, "voice_enabled"):
         r.voice_enabled = ve
     _sync_voice_enabled_to_api_keys(db, candidate_id, r.provider_name or "OpenAI", ve)
     db.commit()
@@ -792,11 +870,12 @@ def update_candidate_llm_key_is_default(
     is_default: bool,
 ) -> None:
     candidate_id = _candidate_id_for_user(db, current_user)
+    model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
     r = (
-        db.query(CandidateLlmApiKeyORM)
+        db.query(model_cls)
         .filter(
-            CandidateLlmApiKeyORM.id == key_id,
-            CandidateLlmApiKeyORM.candidate_id == candidate_id,
+            model_cls.id == key_id,
+            owner_col == raw_id,
         )
         .first()
     )
@@ -817,11 +896,12 @@ def delete_candidate_llm_key_for_user(
     key_id: int,
 ) -> None:
     candidate_id = _candidate_id_for_user(db, current_user)
+    model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
     r = (
-        db.query(CandidateLlmApiKeyORM)
+        db.query(model_cls)
         .filter(
-            CandidateLlmApiKeyORM.id == key_id,
-            CandidateLlmApiKeyORM.candidate_id == candidate_id,
+            model_cls.id == key_id,
+            owner_col == raw_id,
         )
         .first()
     )
@@ -830,6 +910,11 @@ def delete_candidate_llm_key_for_user(
     db.delete(r)
     db.commit()
     ensure_default_llm_key_for_candidate(db, candidate_id, commit=True)
+    try:
+        from fapi.core.cache import invalidate_cache
+        invalidate_cache("aiprep")
+    except Exception:
+        pass
 
 
 def validate_llm_key_batch_for_user(
@@ -843,6 +928,7 @@ def validate_llm_key_batch_for_user(
 
     del session_id  # unused; validation reads from DB
     candidate_id = _candidate_id_for_user(db, current_user)
+    model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
     results: List[Dict[str, Any]] = []
     for item in keys:
         key_id = int(item.get("id", 0))
@@ -860,10 +946,10 @@ def validate_llm_key_batch_for_user(
         row = None
         try:
             row = (
-                db.query(CandidateLlmApiKeyORM)
+                db.query(model_cls)
                 .filter(
-                    CandidateLlmApiKeyORM.id == key_id,
-                    CandidateLlmApiKeyORM.candidate_id == candidate_id,
+                    model_cls.id == key_id,
+                    owner_col == raw_id,
                 )
                 .first()
             )
@@ -892,6 +978,11 @@ def validate_llm_key_batch_for_user(
         ensure_default_llm_key_for_candidate(db, candidate_id, commit=True)
     except Exception:
         pass
+    try:
+        from fapi.core.cache import invalidate_cache
+        invalidate_cache("aiprep")
+    except Exception:
+        pass
 
     return results
 
@@ -902,10 +993,11 @@ def finish_setup_for_user(
 ) -> Dict[str, Any]:
     from fapi.utils.llm_provider_registry import provider_registry
     candidate_id = _candidate_id_for_user(db, current_user)
-    
+    model_cls, owner_col, raw_id = _llm_model_and_owner(candidate_id)
+
     keys = (
-        db.query(CandidateLlmApiKeyORM)
-        .filter(CandidateLlmApiKeyORM.candidate_id == candidate_id)
+        db.query(model_cls)
+        .filter(owner_col == raw_id)
         .all()
     )
     if not keys:

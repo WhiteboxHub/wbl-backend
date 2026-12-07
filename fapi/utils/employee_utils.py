@@ -64,7 +64,15 @@ def create_employee_db(employee_data: dict) -> EmployeeORM:
         if employee.email and employee.status is not None:
             auth_user = session.query(AuthUserORM).filter(func.lower(AuthUserORM.uname) == func.lower(employee.email)).first()
             if auth_user:
-                auth_user.status = "active" if int(employee.status) == 1 else "inactive"
+                is_active_emp = int(employee.status) == 1
+                auth_user.status = "active" if is_active_emp else "inactive"
+                if is_active_emp:
+                    cur_role = getattr(auth_user, "role", None)
+                    if hasattr(cur_role, "value"):
+                        cur_role = cur_role.value
+                    cur_role_str = str(cur_role).lower().strip() if cur_role else ""
+                    if cur_role_str in ("", "guest", "candidate"):
+                        auth_user.role = "employee"
 
         session.commit()
         session.refresh(employee)
@@ -89,7 +97,15 @@ def update_employee_db(employee_id: int, fields: dict) -> EmployeeORM:
             if employee.email and employee.status is not None:
                 auth_user = session.query(AuthUserORM).filter(func.lower(AuthUserORM.uname) == func.lower(employee.email)).first()
                 if auth_user:
-                    auth_user.status = "active" if int(employee.status) == 1 else "inactive"
+                    is_active_emp = int(employee.status) == 1
+                    auth_user.status = "active" if is_active_emp else "inactive"
+                    if is_active_emp:
+                        cur_role = getattr(auth_user, "role", None)
+                        if hasattr(cur_role, "value"):
+                            cur_role = cur_role.value
+                        cur_role_str = str(cur_role).lower().strip() if cur_role else ""
+                        if cur_role_str in ("", "guest", "candidate"):
+                            auth_user.role = "employee"
                     if auth_user.status == "inactive":
                         auth_user.refresh_token = None
                         auth_user.refresh_token_expiry = None

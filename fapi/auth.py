@@ -30,8 +30,10 @@ def cache_get(key):
 
 def determine_user_role(userinfo) -> str:
     db_role = getattr(userinfo, "role", None)
+    if hasattr(db_role, "value"):
+        db_role = db_role.value
     if db_role:
-        return db_role.lower()
+        return str(db_role).lower().strip()
     uname = (getattr(userinfo, "uname", "") or "").lower()
     return "admin" if uname == "admin" else "candidate"
 
