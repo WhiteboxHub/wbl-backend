@@ -4,7 +4,7 @@ from fastapi import HTTPException
 from fapi.db.models import AuthUserORM, LeadORM
 from fapi.utils.db_queries import fetch_candidate_id_and_status_by_email
 from fapi.utils.employee_utils import get_employee_by_email
-from datetime import datetime
+from datetime import datetime, date
 
 
 def get_google_user_by_email(db: Session, email: str):
@@ -43,6 +43,7 @@ def insert_google_user_db(db: Session, email: str, name: str, google_id: str):
             passwd="google_register",
             status=user_status,
             role=user_role,
+            enddate=date(1990, 1, 1),
             registereddate=now,
             lastmoddatetime=now,
         )
