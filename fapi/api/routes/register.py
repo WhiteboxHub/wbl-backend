@@ -7,6 +7,7 @@ from fapi.utils.register_utils import create_user_and_lead
 from fapi.utils.email_utils import send_email_to_user
 from fapi.utils.auth_utils import md5_hash
 from fapi.utils.recaptcha_utils import verify_recaptcha_token, ReCAPTCHAVerificationError
+from fapi.auth import create_access_token, cache_set
 
 
 router = APIRouter()
@@ -40,7 +41,18 @@ async def register_user_api(
     user.uname = user.uname.lower().strip()
     user.passwd = md5_hash(user.passwd)
 
-    create_user_and_lead(db, user)
+    created_user = create_user_and_lead(db, user)
+
+    cache_set(created_user.uname, created_user)
+    access_token = create_access_token(
+        {
+            "sub": created_user.uname,
+            "team": created_user.team or "default_team",
+            "role": "guest",
+            "is_admin": False,
+            "is_employee": False,
+        }
+    )
 
     background_tasks.add_task(
         _send_registration_emails_safe,
@@ -49,4 +61,9 @@ async def register_user_api(
         user_phone=user.phone,
     )
 
-    return {"message": "User registered successfully. Confirmation email sent to the user and admin."}
+    return {
+        "message": "User registered successfully. Confirmation email sent to the user and admin.",
+        "access_token": access_token,
+        "token_type": "bearer",
+        "role": "guest",
+    }

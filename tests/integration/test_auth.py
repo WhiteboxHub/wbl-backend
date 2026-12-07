@@ -208,3 +208,93 @@ def test_signup_succeeds_even_when_email_sending_fails(client, db_session, mocke
     assert created_user.role == "guest"
     assert created_user.status == "active"
 
+
+def test_signup_returns_auto_login_guest_token(client, mocker):
+    """Standard /api/signup returns an active Guest JWT so users can access My App immediately."""
+    mocker.patch("fapi.api.routes.register.verify_recaptcha_token", return_value=True)
+    mocker.patch("fapi.api.routes.register.send_email_to_user")
+
+    res = client.post(
+        "/api/signup",
+        json={
+            "uname": "autologin_guest@example.com",
+            "passwd": "GuestPassword1!",
+            "firstname": "Auto",
+            "lastname": "Guest",
+            "phone": "555-010-1234",
+            "recaptcha_token": "dummy_token",
+        },
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body.get("access_token")
+    assert body.get("token_type") == "bearer"
+    assert body.get("role") == "guest"
+
+    role_res = client.get("/api/user_role", headers={"Authorization": f"Bearer {body['access_token']}"})
+    assert role_res.status_code == 200
+    assert role_res.json()["role"] == "guest"
+    assert role_res.json()["status"] == "active"
+
+
+def test_google_signup_creates_active_guest_and_logs_in(client, db_session, mocker):
+    """New Google OAuth registrations create an active Guest account and can log in immediately."""
+    from fapi.db.models import AuthUserORM, LeadORM
+
+    mocker.patch("fapi.utils.google_auth_utils.get_employee_by_email", return_value=None)
+    mocker.patch("fapi.api.routes.google_auth.get_employee_by_email", return_value=None)
+
+    payload = {
+        "email": "GoogleGuest@example.com",
+        "name": "Google Guest",
+        "google_id": "gid-guest-123",
+    }
+
+    reg_res = client.post("/api/google_users/", json=payload)
+    assert reg_res.status_code == 200, reg_res.text
+
+    db_user = db_session.query(AuthUserORM).filter(AuthUserORM.uname == "googleguest@example.com").first()
+    assert db_user is not None
+    role_val = db_user.role.value if hasattr(db_user.role, "value") else db_user.role
+    assert role_val == "guest"
+    assert db_user.status == "active"
+    assert db_session.query(LeadORM).filter(LeadORM.email == "googleguest@example.com").count() == 1
+
+    chk_res = client.post("/api/check_user/", json=payload)
+    assert chk_res.status_code == 200
+    assert chk_res.json()["exists"] is True
+    assert chk_res.json()["status"] == "active"
+
+    login_res = client.post("/api/google_login/", json=payload)
+    assert login_res.status_code == 200, login_res.text
+    token = login_res.json()["access_token"]
+
+    role_res = client.get("/api/user_role", headers={"Authorization": f"Bearer {token}"})
+    assert role_res.status_code == 200
+    assert role_res.json()["role"] == "guest"
+
+
+def test_google_signup_preserves_existing_candidate_role(client, db_session, mocker):
+    """Pre-existing active candidates signing in via Google for the first time remain candidates."""
+    from fapi.db.models import AuthUserORM, CandidateORM
+
+    mocker.patch("fapi.utils.google_auth_utils.get_employee_by_email", return_value=None)
+    mocker.patch("fapi.api.routes.google_auth.get_employee_by_email", return_value=None)
+
+    db_session.add(CandidateORM(full_name="Existing Cand", email="cand_google@example.com", status="active"))
+    db_session.commit()
+
+    payload = {
+        "email": "cand_google@example.com",
+        "name": "Existing Cand",
+        "google_id": "gid-cand-456",
+    }
+    reg_res = client.post("/api/google_users/", json=payload)
+    assert reg_res.status_code == 200, reg_res.text
+
+    db_user = db_session.query(AuthUserORM).filter(AuthUserORM.uname == "cand_google@example.com").first()
+    assert db_user is not None
+    role_val = db_user.role.value if hasattr(db_user.role, "value") else db_user.role
+    assert role_val == "candidate"
+    assert db_user.status == "active"
+

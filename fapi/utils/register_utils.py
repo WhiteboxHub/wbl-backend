@@ -84,3 +84,5 @@ def create_user_and_lead(db: Session, user: UserRegistration):
         db.add(new_lead)
 
     db.commit()
+    db.refresh(new_user)
+    return new_user

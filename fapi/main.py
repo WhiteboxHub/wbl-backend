@@ -189,15 +189,19 @@ async def startup_event():
                         )
                         conn.commit()
         except Exception as e:
-            logger.info(f"authuser.role ENUM sync check error: {e}")
+            logger.warning(f"authuser.role ENUM sync check failed (apply Flyway migration if DB user lacks DDL privileges): {e}")
 
     # Ensure guest resume and guest LLM key tables exist without modifying candidate tables
     try:
+        from sqlalchemy import inspect as sa_inspect
         from fapi.db.models import GuestResumeORM, GuestLlmApiKeyORM
-        GuestResumeORM.__table__.create(bind=engine, checkfirst=True)
-        GuestLlmApiKeyORM.__table__.create(bind=engine, checkfirst=True)
+        inspector = sa_inspect(engine)
+        if not inspector.has_table("guest_resumes"):
+            GuestResumeORM.__table__.create(bind=engine, checkfirst=True)
+        if not inspector.has_table("guest_llm_api_keys"):
+            GuestLlmApiKeyORM.__table__.create(bind=engine, checkfirst=True)
     except Exception as e:
-        logger.info(f"Guest table creation check error: {e}")
+        logger.warning(f"Guest table creation check failed (apply Flyway migration if DB user lacks DDL privileges): {e}")
 
     # Ensure user_id column exists in application_report (for older DB schemas)
     try:
