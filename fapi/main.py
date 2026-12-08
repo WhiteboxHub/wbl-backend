@@ -75,15 +75,14 @@ try:
         sentry_sdk.init(
             dsn=sentry_dsn,
             environment="production",
-            traces_sample_rate=0.0,
-            profiles_sample_rate=0.0,
             before_send=sentry_before_send,
             integrations=[
                 LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),
                 SqlalchemyIntegration(),
             ],
         )
-except ImportError:
+except Exception as sentry_exc:
+    logging.getLogger("wbl").warning("Sentry initialization skipped: %s", sentry_exc)
     sentry_sdk = None
 
 app = FastAPI(
