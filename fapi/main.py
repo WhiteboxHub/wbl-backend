@@ -75,7 +75,6 @@ try:
         sentry_sdk.init(
             dsn=sentry_dsn,
             environment="production",
-            send_default_pii=False,
             traces_sample_rate=0.0,
             profiles_sample_rate=0.0,
             before_send=sentry_before_send,
