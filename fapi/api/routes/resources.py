@@ -34,6 +34,7 @@ from fapi.utils.resources_utils import (
 )
 from fapi.utils.avatar_dashboard_utils import get_batch_metrics
 from fapi.utils.table_fingerprint import generate_version_for_model
+from fapi.utils.permission_gate import enforce_access, _is_guest
 
 router = APIRouter()
 security = HTTPBearer(auto_error=False)
@@ -142,8 +143,15 @@ async def get_sessions(
 async def get_materials(
     request: Request, 
     course: str = Query(..., description="Course name: QA, UI, or ML"),
-    search: str = Query(..., description="Type of material: Presentations, Cheatsheets, etc.")
+    search: str = Query(..., description="Type of material: Presentations, Cheatsheets, etc."),
+    current_user=Depends(enforce_access),
 ):
+    if _is_guest(current_user) and search.strip().lower() not in ("presentations", "cheatsheets", "git repo's", "git repos"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Guest users can only access Presentations, Cheatsheets, and Git Repos.",
+        )
+
     valid_courses = ["QA", "UI", "ML"]
     if course.upper() not in valid_courses:
         raise HTTPException(
@@ -159,6 +167,7 @@ async def get_materials(
 async def get_github_classroom_repos(
     request: Request,
     course: str = Query("ML", description="Course name: ML"),
+    _current_user=Depends(enforce_access),
 ):
     # 1. Fetch manually added Git materials from the DB
     def _fetch_manual_git():
@@ -210,9 +219,13 @@ def check_batches_version(db: Session = Depends(get_db)):
 @router.get("/batches")
 def get_batches(
     course: str = Query(..., description="Course alias (e.g., ML, UI, DS)"),
+    current_user=Depends(enforce_access),
     db: Session = Depends(get_db)
 ):
-    return fetch_course_batches(course, db)
+    batches = fetch_course_batches(course, db)
+    if _is_guest(current_user):
+        return [b for b in batches if str(b.get("batchname", "")).strip() == "2025-05"]
+    return batches
 
 
 @router.get("/batches/metrics", response_model=BatchMetrics)
@@ -229,9 +242,21 @@ def get_recordings(
     course: str,
     batchid: int,
     search: Optional[str] = None,
+    current_user=Depends(enforce_access),
     db: Session = Depends(get_db)
 ):
     try:
+        if _is_guest(current_user):
+            if batchid == 99999:
+                return fetch_kumar_recordings(db, search=search)
+            allowed_batch = db.query(BatchORM.batchid).filter(BatchORM.batchname == "2025-05").first()
+            if not allowed_batch or batchid != allowed_batch[0]:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Guest users can only access the 2025-05 batch or Kumar Recordings.",
+                )
+            return fetch_subject_batch_recording(course, db, batchid=batchid, search=search)
+
         if batchid == 99999:
             return fetch_kumar_recordings(db, search=search)
         return fetch_subject_batch_recording(course, db, batchid=batchid, search=search)

@@ -64,6 +64,8 @@ def determine_user_role(user):
         return {"role": "employee", "is_admin": False, "is_employee": True}
     elif user_role == 'candidate':
         return {"role": "candidate", "is_admin": False, "is_employee": False}
+    elif user_role == 'guest':
+        return {"role": "guest", "is_admin": False, "is_employee": False}
 
     # Fallback for legacy database records where AuthUser.role is unset / None
     with SessionLocal() as db:
@@ -129,6 +131,16 @@ async def authenticate_user(uname: str, passwd: str, db: Session):
             **user.__dict__,
             "candidateid": None,
             "role": "candidate",
+            "is_admin": False,
+            "is_employee": False
+        }
+    elif user_role == "guest":
+        verified_uname = (user.uname or "").lower().strip()
+        candidate_info = fetch_candidate_id_and_status_by_email(db, verified_uname)
+        return {
+            **user.__dict__,
+            "candidateid": candidate_info.candidateid if candidate_info else None,
+            "role": "guest",
             "is_admin": False,
             "is_employee": False
         }

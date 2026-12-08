@@ -1,4 +1,4 @@
-from fapi.utils.permission_gate import enforce_access
+from fapi.utils.permission_gate import enforce_access, block_guest_access
 from fapi.api.routes import (
     candidate, leads, google_auth, talent_search, user_role,
     contact, login, register, resources, vendor_contact,
@@ -254,7 +254,7 @@ app.include_router(vendor_contact.router, prefix="/api", tags=["Vendor Contact E
 app.include_router(vendor.router, prefix="/api", tags=["Vendor"], dependencies=[Depends(enforce_access)])
 app.include_router(leads.router, prefix="/api", tags=["Leads"], dependencies=[Depends(enforce_access)])
 app.include_router(employee.router, prefix="/api", tags=["Employee"], dependencies=[Depends(enforce_access)])
-app.include_router(employee_tasks.router, prefix="/api", tags=["Employee Tasks"])
+app.include_router(employee_tasks.router, prefix="/api", tags=["Employee Tasks"], dependencies=[Depends(block_guest_access)])
 app.include_router(talent_search.router,  prefix="/api", tags=["Talent Search"], dependencies=[Depends(enforce_access)])
 app.include_router(user_role.router, prefix="/api", tags=["User Role"])
 app.include_router(password.router, prefix="/api", tags=["Password"])
@@ -270,7 +270,7 @@ app.include_router(subject.router, prefix="/api", tags=["Subjects"], dependencie
 app.include_router(course_subject.router, prefix="/api", tags=["Course Subjects"], dependencies=[Depends(enforce_access)])
 app.include_router(course_content.router, prefix="/api", tags=["Course Contents"], dependencies=[Depends(enforce_access)])
 app.include_router(course_material.router, prefix="/api", tags=["Course Materials"], dependencies=[Depends(enforce_access)])
-app.include_router(referrals.router, prefix="/api", tags=["Referrals"])
+app.include_router(referrals.router, prefix="/api", tags=["Referrals"], dependencies=[Depends(block_guest_access)])
 app.include_router(avatar_dashboard.router, prefix="/api", tags=["Avatar Dashboard"], dependencies=[Depends(enforce_access)])
 app.include_router(projects.router, prefix="/api", tags=["Projects"], dependencies=[Depends(enforce_access)])
 app.include_router(contact.router, prefix="/api", tags=["Contact"])
@@ -279,17 +279,17 @@ app.include_router(register.router,  prefix="/api", tags=["Register"])
 app.include_router(login.router,  prefix="/api", tags=["Login"])
 app.include_router(unsubscribe.router, prefix="/api", tags=["Unsubscribe"])
 app.include_router(google_auth.router, prefix="/api", tags=["Google Authentication"])
-app.include_router(candidate_dashboard.router, prefix="/api", tags=["Candidate Dashboard"])
-app.include_router(internal_documents.router, prefix="/api/internal-documents", tags=["Internal Documents"])
+app.include_router(candidate_dashboard.router, prefix="/api", tags=["Candidate Dashboard"], dependencies=[Depends(block_guest_access)])
+app.include_router(internal_documents.router, prefix="/api/internal-documents", tags=["Internal Documents"], dependencies=[Depends(block_guest_access)])
 app.include_router(jobs.router, prefix="/api", tags=["Job Activity Log"], dependencies=[Depends(enforce_access)])
 app.include_router(placement_fee_collection.router, prefix="/api", tags=["Placement Fee Collection"], dependencies=[Depends(enforce_access)])
 app.include_router(placement_commission.router, prefix="/api", tags=["Placement Commission"], dependencies=[Depends(enforce_access)])
 app.include_router(job_automation_keywords.router, prefix="/api", tags=["Job Automation Keywords"], dependencies=[Depends(enforce_access)])
 app.include_router(hr_contact.router, prefix="/api", tags=["HR Contact"], dependencies=[Depends(enforce_access)])
-app.include_router(sync_cli.router, prefix="/api", tags=["JobCLI Sync"])
-app.include_router(cli_analytics.router, prefix="/api", tags=["WboxCLI Analytics"])
+app.include_router(sync_cli.router, prefix="/api", tags=["JobCLI Sync"], dependencies=[Depends(block_guest_access)])
+app.include_router(cli_analytics.router, prefix="/api", tags=["WboxCLI Analytics"], dependencies=[Depends(block_guest_access)])
 app.include_router(tracking.router, prefix="/api", tags=["ATS Reporting"])
-app.include_router(aiprep_analytics.router, prefix="/api")
+app.include_router(aiprep_analytics.router, prefix="/api", dependencies=[Depends(block_guest_access)])
 
 @app.get("/api/analytics/ai-prep-report", tags=["AI Prep Analytics"])
 def get_ai_prep_report_alias(db=Depends(get_db), current_user=Depends(staff_or_admin_required)):

@@ -270,6 +270,8 @@ class CandidateORM(Base):
     move_to_prep = Column(Boolean, default=False)
     placement_percentage = Column(Integer, default=13, nullable=True)
     enrollment_status = Column(String(50), default="not completed", nullable=True)
+    is_guest = Column(Boolean, nullable=False, default=False, server_default="0")
+    resume_json = Column(JSON, nullable=True)
 
     joined_recordings = relationship(
         "Recording",

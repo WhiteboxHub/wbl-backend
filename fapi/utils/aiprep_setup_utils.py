@@ -304,10 +304,16 @@ def process_resume_parsing(content: bytes, filename: str, candidate_id: int, mar
 def _get_candidate_id(db, user_email: str) -> int:
     from sqlalchemy import text
     from fapi.db.models import CandidateORM, AuthUserORM
-    row = db.query(CandidateORM.id).join(AuthUserORM, CandidateORM.email == AuthUserORM.uname).filter(AuthUserORM.uname == user_email).first()
+    row = (
+        db.query(CandidateORM.id)
+        .execution_options(include_guests=True)
+        .join(AuthUserORM, CandidateORM.email == AuthUserORM.uname)
+        .filter(AuthUserORM.uname == user_email)
+        .first()
+    )
     
     if not row:
-        row = db.query(CandidateORM.id).filter(CandidateORM.email == user_email).first()
+        row = db.query(CandidateORM.id).execution_options(include_guests=True).filter(CandidateORM.email == user_email).first()
         
     if not row:
         raise ValueError(f"Candidate profile not found for email: {user_email}")
@@ -495,30 +501,31 @@ def clean_resume_data(data):
     else:
         return data
 
-def save_resume_for_session(db, session_id: typing.Union[str, int], resume_data: dict, candidate_id: typing.Optional[int] = None) -> dict:
-    from sqlalchemy import text
+def _validate_and_sanitize_resume(resume_data: dict) -> dict:
     from fastapi import HTTPException
     import json
-    
+
     try:
         if isinstance(resume_data, str):
             try:
                 resume_data = json.loads(resume_data)
             except json.JSONDecodeError:
                 raise HTTPException(status_code=400, detail="Invalid JSON format in resume data")
-        
+
         resume_data = clean_resume_data(resume_data)
-        
+
         validated_resume = ResumeDataSchema.model_validate(resume_data)
-        sanitized_data = validated_resume.model_dump(
-            by_alias=True, 
+        return validated_resume.model_dump(
+            by_alias=True,
             exclude_none=True,
             include={
-                'basics', 'work', 'education', 'skills', 
-                'projects', 'awards', 'headings', 'sections', 
+                'basics', 'work', 'education', 'skills',
+                'projects', 'awards', 'headings', 'sections',
                 'selectedTemplate', 'meta_filename'
             }
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Pydantic validation failed for resume data: {e}")
         error_detail = "Invalid resume data format"
@@ -527,6 +534,45 @@ def save_resume_for_session(db, session_id: typing.Union[str, int], resume_data:
             error_msg = "; ".join([f"{'.'.join(str(loc) for loc in err['loc'])}: {err['msg']}" for err in e.errors()])
             error_detail = f"Invalid resume data format: {error_msg}"
         raise HTTPException(status_code=400, detail=error_detail)
+
+
+def _save_candidate_resume_json(db, candidate_id: int, resume_data: dict) -> dict:
+    from fastapi import HTTPException
+    sanitized_data = _validate_and_sanitize_resume(resume_data)
+    cand = (
+        db.query(CandidateORM)
+        .execution_options(include_guests=True)
+        .filter(CandidateORM.id == candidate_id)
+        .first()
+    )
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    cand.resume_json = sanitized_data
+    db.commit()
+    return sanitized_data
+
+
+def _parse_raw_resume_value(raw):
+    if not raw:
+        return None
+    if isinstance(raw, str):
+        try:
+            import json
+            parsed = json.loads(raw)
+            if isinstance(parsed, str):
+                try:
+                    parsed = json.loads(parsed)
+                except Exception:
+                    pass
+            return parsed
+        except Exception:
+            return None
+    return raw
+
+
+def save_resume_for_session(db, session_id: typing.Union[str, int], resume_data: dict, candidate_id: typing.Optional[int] = None) -> dict:
+    from fastapi import HTTPException
+    sanitized_data = _validate_and_sanitize_resume(resume_data)
     
     try:
         session_id_int = int(session_id)
@@ -546,6 +592,14 @@ def save_resume_for_session(db, session_id: typing.Union[str, int], resume_data:
         raise HTTPException(status_code=403, detail="Not authorized to edit this session or session not found")
         
     cm.candidate_json = sanitized_data
+    cand = (
+        db.query(CandidateORM)
+        .execution_options(include_guests=True)
+        .filter(CandidateORM.id == candidate_id)
+        .first()
+    )
+    if cand:
+        cand.resume_json = sanitized_data
     db.commit()
     return sanitized_data
 
@@ -557,51 +611,56 @@ from fapi.utils.encryption_utils import encrypt_api_key, decrypt_api_key
 def fetch_resume_raw(db, session_id: str):
     if not session_id or session_id == "null": return None
     try:
-        from fapi.db.models import CandidateMarketingORM
-        marketing_id = int(session_id)
-        result = db.query(CandidateMarketingORM.candidate_json).filter(CandidateMarketingORM.id == marketing_id).first()
+        from fapi.db.models import CandidateMarketingORM, CandidateORM
+        sid_int = int(session_id)
+        cand = (
+            db.query(CandidateORM.resume_json)
+            .execution_options(include_guests=True)
+            .filter(CandidateORM.id == sid_int)
+            .first()
+        )
+        if cand and cand[0]:
+            parsed = _parse_raw_resume_value(cand[0])
+            if parsed is not None:
+                return parsed
+
+        mktg_by_cand = (
+            db.query(CandidateMarketingORM.candidate_json)
+            .filter(CandidateMarketingORM.candidate_id == sid_int)
+            .order_by(CandidateMarketingORM.id.desc())
+            .first()
+        )
+        if mktg_by_cand and mktg_by_cand[0]:
+            parsed = _parse_raw_resume_value(mktg_by_cand[0])
+            if parsed is not None:
+                return parsed
+
+        result = db.query(CandidateMarketingORM.candidate_json).filter(CandidateMarketingORM.id == sid_int).first()
         if not result or not result[0]:
             return None
-        raw = result[0]
-        if isinstance(raw, str):
-            try:
-                import json
-                parsed = json.loads(raw)
-                if isinstance(parsed, str):
-                    try:
-                        parsed = json.loads(parsed)
-                    except Exception:
-                        pass
-                return parsed
-            except Exception:
-                return None
-        return raw
+        return _parse_raw_resume_value(result[0])
     except Exception:
         return None
 
 def _resolve_session(db, data: SetupInit) -> int:
     from fapi.db.models import CandidateMarketingORM, CandidateORM
+    candidate_id = None
+    if data.candidate_id:
+        result = db.query(CandidateORM.id).execution_options(include_guests=True).filter(CandidateORM.id == int(data.candidate_id)).first()
+        if result: candidate_id = result[0]
+    if not candidate_id and data.candidate_email:
+        result = db.query(CandidateORM.id).execution_options(include_guests=True).filter(CandidateORM.email == data.candidate_email).first()
+        if result: candidate_id = result[0]
+    if candidate_id:
+        return candidate_id
     if data.prep_token:
+        result = db.query(CandidateORM.id).execution_options(include_guests=True).filter(CandidateORM.id == int(data.prep_token)).first()
+        if result: return result[0]
         result = db.query(CandidateMarketingORM.id).filter(CandidateMarketingORM.id == int(data.prep_token)).first()
         if result: return result[0]
     if data.marketing_id:
         result = db.query(CandidateMarketingORM.id).filter(CandidateMarketingORM.id == int(data.marketing_id)).first()
         if result: return result[0]
-    candidate_id = None
-    if data.candidate_id:
-        result = db.query(CandidateORM.id).filter(CandidateORM.id == int(data.candidate_id)).first()
-        if result: candidate_id = result[0]
-    if not candidate_id and data.candidate_email:
-        result = db.query(CandidateORM.id).filter(CandidateORM.email == data.candidate_email).first()
-        if result: candidate_id = result[0]
-    if candidate_id:
-        result = db.query(CandidateMarketingORM.id).filter(CandidateMarketingORM.candidate_id == candidate_id).order_by(CandidateMarketingORM.id.desc()).first()
-        if result: return result[0]
-        new_cm = CandidateMarketingORM(candidate_id=candidate_id, status='active')
-        db.add(new_cm)
-        db.commit()
-        db.refresh(new_cm)
-        return new_cm.id
     raise HTTPException(status_code=400, detail="Cannot resolve session from provided tokens")
 
 def _upsert_eval_login(db, marketing_id: int):
@@ -611,24 +670,47 @@ def get_resume_summary_logic(session_id: str, db):
     try:
         if session_id == "null" or not session_id:
             raise HTTPException(status_code=404, detail="Invalid session ID")
-        marketing_id = int(session_id)
+        sid_int = int(session_id)
         from fapi.db.models import CandidateMarketingORM, CandidateORM
-        cand_result = db.query(
-            CandidateORM.full_name.label("name"),
-            CandidateMarketingORM.email,
-            CandidateMarketingORM.candidate_id,
-            CandidateMarketingORM.candidate_json.isnot(None).label("has_binary_resume")
-        ).join(CandidateORM, CandidateORM.id == CandidateMarketingORM.candidate_id).filter(
-            CandidateMarketingORM.id == marketing_id
-        ).first()
-        cand_row = cand_result._mapping if cand_result else None
-        if not cand_row:
-            raise HTTPException(status_code=404, detail="Session/Candidate not found")
-        candidate_name = cand_row["name"] if cand_row and cand_row.get("name") else ""
-        candidate_email = cand_row["email"] if cand_row and cand_row.get("email") else ""
-        cid = cand_row["candidate_id"] if cand_row else None
-        has_binary_resume = bool(cand_row["has_binary_resume"]) if cand_row and "has_binary_resume" in cand_row else False
-        raw_resume = fetch_resume_raw(db, session_id)
+        cand = (
+            db.query(CandidateORM)
+            .execution_options(include_guests=True)
+            .filter(CandidateORM.id == sid_int)
+            .first()
+        )
+        if cand:
+            cid = cand.id
+            candidate_name = cand.full_name or ""
+            candidate_email = cand.email or ""
+            raw_resume = _parse_raw_resume_value(cand.resume_json)
+            if raw_resume is None:
+                mktg = (
+                    db.query(CandidateMarketingORM.candidate_json)
+                    .filter(CandidateMarketingORM.candidate_id == cid)
+                    .order_by(CandidateMarketingORM.id.desc())
+                    .first()
+                )
+                if mktg and mktg[0]:
+                    raw_resume = _parse_raw_resume_value(mktg[0])
+            has_binary_resume = raw_resume is not None
+        else:
+            cand_result = db.query(
+                CandidateORM.full_name.label("name"),
+                CandidateORM.email.label("cand_email"),
+                CandidateMarketingORM.email,
+                CandidateMarketingORM.candidate_id,
+                CandidateMarketingORM.candidate_json.isnot(None).label("has_binary_resume")
+            ).join(CandidateORM, CandidateORM.id == CandidateMarketingORM.candidate_id).execution_options(include_guests=True).filter(
+                CandidateMarketingORM.id == sid_int
+            ).first()
+            cand_row = cand_result._mapping if cand_result else None
+            if not cand_row:
+                raise HTTPException(status_code=404, detail="Session/Candidate not found")
+            candidate_name = cand_row["name"] if cand_row and cand_row.get("name") else ""
+            candidate_email = (cand_row.get("email") or cand_row.get("cand_email") or "") if cand_row else ""
+            cid = cand_row["candidate_id"] if cand_row else None
+            has_binary_resume = bool(cand_row["has_binary_resume"]) if cand_row and "has_binary_resume" in cand_row else False
+            raw_resume = fetch_resume_raw(db, session_id)
         has_resume = raw_resume is not None
         llm_keys = []
         has_api_key = False
@@ -706,17 +788,28 @@ async def sync_from_wbl_logic(data: SyncFromWblRequest, db):
         result = db.query(AiPrepToolProjectContextORM.id).filter(AiPrepToolProjectContextORM.user_id == str(candidate_id)).first()
         needs_extraction = not result
         from fapi.db.models import CandidateMarketingORM, CandidateORM
-        res = db.query(
-            CandidateORM.full_name.label("name"),
-            CandidateORM.email
-        ).join(CandidateMarketingORM, CandidateORM.id == CandidateMarketingORM.candidate_id).filter(
-            CandidateMarketingORM.id == candidate_id
-        ).first()
-        row = res._mapping if res else None
-        if row:
-            if row.get("name"):
-                name = row["name"]
-            email = row.get("email") or ""
+        cand = (
+            db.query(CandidateORM)
+            .execution_options(include_guests=True)
+            .filter(CandidateORM.id == candidate_id)
+            .first()
+        )
+        if cand:
+            if cand.full_name:
+                name = cand.full_name
+            email = cand.email or ""
+        else:
+            res = db.query(
+                CandidateORM.full_name.label("name"),
+                CandidateORM.email
+            ).join(CandidateMarketingORM, CandidateORM.id == CandidateMarketingORM.candidate_id).execution_options(include_guests=True).filter(
+                CandidateMarketingORM.id == candidate_id
+            ).first()
+            row = res._mapping if res else None
+            if row:
+                if row.get("name"):
+                    name = row["name"]
+                email = row.get("email") or ""
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     if needs_extraction:
@@ -729,7 +822,7 @@ async def sync_from_wbl_logic(data: SyncFromWblRequest, db):
 def get_current_user_logic(user_email: str, db):
     try:
         candidate_id = _get_candidate_id(db, user_email)
-        row = db.query(CandidateORM.full_name).filter(CandidateORM.id == candidate_id).first()
+        row = db.query(CandidateORM.full_name).execution_options(include_guests=True).filter(CandidateORM.id == candidate_id).first()
         name = row[0] if row and row[0] else "Candidate"
         return {
             "session_id": str(candidate_id),
@@ -743,7 +836,20 @@ def get_current_user_logic(user_email: str, db):
 def get_setup_status_logic(user_email: str, db):
     try:
         candidate_id = _get_candidate_id(db, user_email)
-        resume_exists = db.query(CandidateMarketingORM.id).filter(CandidateMarketingORM.candidate_id == candidate_id, CandidateMarketingORM.candidate_json.isnot(None)).first() is not None
+        cand_resume_exists = (
+            db.query(CandidateORM.id)
+            .execution_options(include_guests=True)
+            .filter(CandidateORM.id == candidate_id, CandidateORM.resume_json.isnot(None))
+            .first()
+            is not None
+        )
+        mktg_resume_exists = (
+            db.query(CandidateMarketingORM.id)
+            .filter(CandidateMarketingORM.candidate_id == candidate_id, CandidateMarketingORM.candidate_json.isnot(None))
+            .first()
+            is not None
+        )
+        resume_exists = cand_resume_exists or mktg_resume_exists
         keys_exist = db.query(CandidateLlmApiKeyORM.id).filter(CandidateLlmApiKeyORM.candidate_id == candidate_id).first() is not None
         return {
             "resume_uploaded": resume_exists,
@@ -758,28 +864,19 @@ async def upload_resume_file_logic(file, resume_json, user_email: str, db):
     import json
     try:
         candidate_id = _get_candidate_id(db, user_email)
-        from datetime import datetime
-        marketing = db.query(CandidateMarketingORM).filter(CandidateMarketingORM.candidate_id == candidate_id).order_by(CandidateMarketingORM.id.desc()).first()
-        if not marketing:
-            marketing = CandidateMarketingORM(candidate_id=candidate_id, status='active', start_date=datetime.utcnow().date())
-            db.add(marketing)
-            db.commit()
-            db.refresh(marketing)
-        marketing_id_row = [marketing.id]
-        marketing_id = marketing_id_row[0]
         updated_resume = None
         file_name = file.filename if file else "resume.json"
         if file:
             content = await file.read()
             if file.filename.endswith(".json") or file.content_type == "application/json":
                 updated_resume = json.loads(content.decode("utf-8"))
-                updated_resume = save_resume_for_session(db, marketing_id, updated_resume, candidate_id=candidate_id)
+                updated_resume = _save_candidate_resume_json(db, candidate_id, updated_resume)
             else:
-                updated_resume = process_resume_parsing(content, file.filename, candidate_id, marketing_id, db)
-                updated_resume = save_resume_for_session(db, marketing_id, updated_resume, candidate_id=candidate_id)
+                updated_resume = process_resume_parsing(content, file.filename, candidate_id, candidate_id, db)
+                updated_resume = _save_candidate_resume_json(db, candidate_id, updated_resume)
         elif resume_json:
             updated_resume = json.loads(resume_json)
-            updated_resume = save_resume_for_session(db, marketing_id, updated_resume, candidate_id=candidate_id)
+            updated_resume = _save_candidate_resume_json(db, candidate_id, updated_resume)
         else:
             raise HTTPException(status_code=400, detail="No file or resume_json provided")
         return {"resume_json": updated_resume, "file_name": file_name}
@@ -792,11 +889,22 @@ async def upload_resume_file_logic(file, resume_json, user_email: str, db):
 def get_resume_logic(user_email: str, db):
     try:
         candidate_id = _get_candidate_id(db, user_email)
-        marketing = db.query(CandidateMarketingORM.id).filter(CandidateMarketingORM.candidate_id == candidate_id).order_by(CandidateMarketingORM.id.desc()).first()
-        marketing_id_row = [marketing[0]] if marketing else None
-        if not marketing_id_row:
-            raise HTTPException(status_code=404, detail="Resume not found")
-        raw = fetch_resume_raw(db, str(marketing_id_row[0]))
+        cand = (
+            db.query(CandidateORM.resume_json)
+            .execution_options(include_guests=True)
+            .filter(CandidateORM.id == candidate_id)
+            .first()
+        )
+        raw = _parse_raw_resume_value(cand[0]) if cand and cand[0] else None
+        if not raw:
+            marketing = (
+                db.query(CandidateMarketingORM.id)
+                .filter(CandidateMarketingORM.candidate_id == candidate_id)
+                .order_by(CandidateMarketingORM.id.desc())
+                .first()
+            )
+            if marketing:
+                raw = fetch_resume_raw(db, str(marketing[0]))
         if not raw:
             raise HTTPException(status_code=404, detail="Resume not found")
         return {"resume_json": raw}
@@ -814,26 +922,57 @@ def update_resume_logic(body: ResumeCreate, user_email: str, db):
                 session_id_int = int(body.session_id)
             except ValueError:
                 raise HTTPException(status_code=400, detail="Invalid session ID format")
-                
-            cm = db.query(CandidateMarketingORM).filter(
-                CandidateMarketingORM.id == session_id_int,
-                CandidateMarketingORM.candidate_id == candidate_id
-            ).first()
-            if not cm:
-                raise HTTPException(status_code=403, detail="Not authorized to edit this session")
-            sanitized = save_resume_for_session(db, session_id_int, body.resume_json, candidate_id=candidate_id)
-        else:
-            marketing = db.query(CandidateMarketingORM.id).filter(CandidateMarketingORM.candidate_id == candidate_id).order_by(CandidateMarketingORM.id.desc()).first()
-            marketing_id_row = [marketing[0]] if marketing else None
-            if not marketing_id_row:
-                raise HTTPException(status_code=404, detail="Candidate marketing not found")
-            sanitized = save_resume_for_session(db, marketing_id_row[0], body.resume_json, candidate_id=candidate_id)
+
+            if session_id_int != candidate_id:
+                cm = db.query(CandidateMarketingORM).filter(
+                    CandidateMarketingORM.id == session_id_int,
+                    CandidateMarketingORM.candidate_id == candidate_id
+                ).first()
+                if not cm:
+                    raise HTTPException(status_code=403, detail="Not authorized to edit this session")
+                sanitized = save_resume_for_session(db, session_id_int, body.resume_json, candidate_id=candidate_id)
+                return {"resume_json": sanitized, "file_name": body.file_name}
+
+        sanitized = _save_candidate_resume_json(db, candidate_id, body.resume_json)
         return {"resume_json": sanitized, "file_name": body.file_name}
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"update_resume error for {user_email}: {e}")
         raise HTTPException(status_code=500, detail="Failed to update resume")
+
+
+def delete_resume_logic(user_email: str, db):
+    try:
+        candidate_id = _get_candidate_id(db, user_email)
+        cand = (
+            db.query(CandidateORM)
+            .execution_options(include_guests=True)
+            .filter(CandidateORM.id == candidate_id)
+            .first()
+        )
+        marketing = (
+            db.query(CandidateMarketingORM)
+            .filter(CandidateMarketingORM.candidate_id == candidate_id)
+            .order_by(CandidateMarketingORM.id.desc())
+            .first()
+        )
+        has_cand_resume = bool(cand and cand.resume_json is not None)
+        has_mktg_resume = bool(marketing and marketing.candidate_json is not None)
+        if not has_cand_resume and not has_mktg_resume:
+            raise HTTPException(status_code=404, detail="Resume not found")
+        if has_cand_resume:
+            cand.resume_json = None
+        if has_mktg_resume:
+            marketing.candidate_json = None
+        db.commit()
+        return {"message": "Resume deleted successfully"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"delete_resume error for {user_email}: {e}")
+        raise HTTPException(status_code=500, detail="Failed to delete resume")
+
 
 def add_api_key_logic(body: APIKeyCreate, user_email: str, db):
     provider = body.provider_name.lower()
@@ -911,16 +1050,25 @@ def delete_api_key_logic(key_id: int, user_email: str, db):
         logger.error(f"delete_api_key error for {user_email}: {e}")
         raise HTTPException(status_code=500, detail="Failed to delete API key")
 
+def _resolve_project_context(db, candidate_id: int):
+    ctx = db.query(AiPrepToolProjectContextORM).filter(AiPrepToolProjectContextORM.user_id == str(candidate_id)).first()
+    if not ctx:
+        marketing = (
+            db.query(CandidateMarketingORM.id)
+            .filter(CandidateMarketingORM.candidate_id == candidate_id)
+            .order_by(CandidateMarketingORM.id.desc())
+            .first()
+        )
+        if marketing:
+            ctx = db.query(AiPrepToolProjectContextORM).filter(AiPrepToolProjectContextORM.user_id == str(marketing[0])).first()
+    return ctx
+
+
 def extract_project_logic(user_email: str, db):
     try:
         candidate_id = _get_candidate_id(db, user_email)
-        marketing = db.query(CandidateMarketingORM.id).filter(CandidateMarketingORM.candidate_id == candidate_id).order_by(CandidateMarketingORM.id.desc()).first()
-        marketing_id_row = [marketing[0]] if marketing else None
-        if not marketing_id_row:
-            raise HTTPException(status_code=404, detail="Setup not completed yet")
-        marketing_id = str(marketing_id_row[0])
         import json
-        ctx = db.query(AiPrepToolProjectContextORM).filter(AiPrepToolProjectContextORM.user_id == str(marketing_id)).first()
+        ctx = _resolve_project_context(db, candidate_id)
         if ctx:
             res = {c.name: getattr(ctx, c.name) for c in ctx.__table__.columns}
             try: res["skills"] = json.loads(res.get("skills") or "[]")
@@ -934,13 +1082,8 @@ def extract_project_logic(user_email: str, db):
 def get_latest_project_logic(user_email: str, db):
     try:
         candidate_id = _get_candidate_id(db, user_email)
-        marketing = db.query(CandidateMarketingORM.id).filter(CandidateMarketingORM.candidate_id == candidate_id).order_by(CandidateMarketingORM.id.desc()).first()
-        marketing_id_row = [marketing[0]] if marketing else None
-        if not marketing_id_row:
-            return {}
-        marketing_id = str(marketing_id_row[0])
         import json
-        ctx = db.query(AiPrepToolProjectContextORM).filter(AiPrepToolProjectContextORM.user_id == str(marketing_id)).first()
+        ctx = _resolve_project_context(db, candidate_id)
         if ctx:
             res = {c.name: getattr(ctx, c.name) for c in ctx.__table__.columns}
             try: res["skills"] = json.loads(res.get("skills") or "[]")

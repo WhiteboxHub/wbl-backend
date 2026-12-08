@@ -97,13 +97,37 @@ def get_current_user(
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
 
-    # attach token flags
-    for attr in ["role", "is_admin", "is_employee"]:
-        if attr in payload:
-            try:
-                setattr(user, attr, payload[attr])
-            except Exception:
-                pass
+    # Resolve authoritative role from DB (so live role upgrades take effect without re-login),
+    # falling back to JWT claims only when DB role is unset or for admin-elevated employees.
+    db_role = getattr(user, "role", None)
+    if hasattr(db_role, "value"):
+        db_role = db_role.value
+    db_role_str = str(db_role).lower().strip() if db_role else ""
+    uname_lower = (getattr(user, "uname", "") or "").lower().strip()
+
+    if uname_lower == "admin" or db_role_str == "admin":
+        effective_role = "admin"
+        is_admin = True
+        is_employee = True
+    elif db_role_str == "employee":
+        elevated_admin = bool(payload.get("is_admin", False) or payload.get("role") == "admin")
+        effective_role = "admin" if elevated_admin else "employee"
+        is_admin = elevated_admin
+        is_employee = True
+    elif db_role_str in ("candidate", "guest"):
+        effective_role = db_role_str
+        is_admin = False
+        is_employee = False
+    else:
+        effective_role = payload.get("role")
+        is_admin = bool(payload.get("is_admin", False))
+        is_employee = bool(payload.get("is_employee", False))
+
+    for attr, val in (("role", effective_role), ("is_admin", is_admin), ("is_employee", is_employee)):
+        try:
+            setattr(user, attr, val)
+        except Exception:
+            pass
 
     return user
 User = AuthUserORM

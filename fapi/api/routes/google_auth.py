@@ -63,7 +63,12 @@ async def login_google_user(user: GoogleUserCreate, db: Session = Depends(get_db
             detail="Inactive account. Please contact admin."
         )
 
-    # 3. Candidate table check
+    # 3. Role / record check
+    existing_role = getattr(existing_user, "role", None)
+    if hasattr(existing_role, "value"):
+        existing_role = existing_role.value
+    existing_role_lower = str(existing_role).lower().strip() if existing_role else ""
+
     candidate_info = fetch_candidate_id_and_status_by_email(db, user.email)
     if candidate_info:
         # This is a candidate
@@ -73,8 +78,7 @@ async def login_google_user(user: GoogleUserCreate, db: Session = Depends(get_db
                 detail="Candidate account is inactive. Please contact Recruiting at +1 925-557-1053."
             )
         # Set candidate role
-        user_role = getattr(existing_user, "role", "candidate")
-        user_role = user_role.lower() if user_role else "candidate"
+        user_role = existing_role_lower or "candidate"
         token_data = {
             "sub": existing_user.uname,
             "team": getattr(existing_user, "team", "default_team"),
@@ -85,13 +89,18 @@ async def login_google_user(user: GoogleUserCreate, db: Session = Depends(get_db
         employee = get_employee_by_email(user.email)
         if employee and employee['status'] == 1:
             # This is an active employee
-            user_role = getattr(existing_user, "role", "employee")
-            user_role = user_role.lower() if user_role else "employee"
+            user_role = existing_role_lower or "employee"
             token_data = {
                 "sub": existing_user.uname,
                 "team": getattr(existing_user, "team", "default_team"),
                 "role": user_role,
                 "is_employee": True
+            }
+        elif existing_role_lower == "guest":
+            token_data = {
+                "sub": existing_user.uname,
+                "team": getattr(existing_user, "team", "default_team"),
+                "role": "guest",
             }
         else:
             raise HTTPException(
