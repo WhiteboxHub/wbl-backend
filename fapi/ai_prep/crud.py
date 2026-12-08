@@ -271,7 +271,27 @@ def list_assessments_for_employee(
     limit: int = 50,
     offset: int = 0,
 ) -> Tuple[List[AiPrepAssessmentORM], int]:
-    return list_assessments(db, candidate_id=candidate_id, status=status, limit=limit, offset=offset)
+    if candidate_id is not None:
+        return list_assessments(db, candidate_id=candidate_id, status=status, limit=limit, offset=offset)
+    if limit is None or limit < 1 or limit > MAX_PAGE_SIZE:
+        limit = DEFAULT_PAGE_SIZE
+    if offset is None or offset < 0:
+        offset = 0
+    # Joining CandidateORM triggers the global do_orm_execute filter (excludes is_guest == True)
+    query = db.query(AiPrepAssessmentORM).join(
+        CandidateORM, CandidateORM.id == AiPrepAssessmentORM.candidate_id
+    )
+    if status:
+        query = query.filter(AiPrepAssessmentORM.status == status)
+    total = query.order_by(None).count()
+    items = (
+        query
+        .order_by(desc(AiPrepAssessmentORM.created_at), desc(AiPrepAssessmentORM.id))
+        .limit(limit)
+        .offset(offset)
+        .all()
+    )
+    return items, total
 
 
 def save_assessment_data(
@@ -791,7 +811,7 @@ def get_candidate_llm_config(db: Session, candidate_id: int) -> Dict[str, Any]:
 
 def check_candidate_resume(db: Session, candidate_id: int) -> Dict[str, Any]:
     """Checks whether the candidate has an uploaded and parsed resume."""
-    candidate = db.query(CandidateORM).filter(CandidateORM.id == candidate_id).first()
+    candidate = db.query(CandidateORM).execution_options(include_guests=True).filter(CandidateORM.id == candidate_id).first()
     if not candidate:
         return {
             "status": "failure",
@@ -811,14 +831,15 @@ def check_candidate_resume(db: Session, candidate_id: int) -> Dict[str, Any]:
     )
 
     candidate_name = (candidate.full_name or "").strip() or candidate.email
-    has_resume = bool(mktg and mktg.resume_url)
+    has_resume = bool(candidate.resume_json or (mktg and mktg.resume_url))
     parsed_json = None
-    if mktg and mktg.candidate_json:
-        if isinstance(mktg.candidate_json, dict):
-            parsed_json = mktg.candidate_json
-        elif isinstance(mktg.candidate_json, str):
+    raw_json = candidate.resume_json if candidate.resume_json is not None else (mktg.candidate_json if mktg else None)
+    if raw_json:
+        if isinstance(raw_json, dict):
+            parsed_json = raw_json
+        elif isinstance(raw_json, str):
             try:
-                parsed_json = json.loads(mktg.candidate_json)
+                parsed_json = json.loads(raw_json)
             except Exception:
                 parsed_json = None
 
@@ -850,6 +871,22 @@ def check_candidate_resume(db: Session, candidate_id: int) -> Dict[str, Any]:
 
 
 def get_candidate_resume_json(db: Session, candidate_id: int) -> Optional[Dict[str, Any]]:
+    cand = (
+        db.query(CandidateORM)
+        .execution_options(include_guests=True)
+        .filter(CandidateORM.id == candidate_id)
+        .first()
+    )
+    if cand and cand.resume_json is not None:
+        if isinstance(cand.resume_json, dict):
+            return cand.resume_json
+        if isinstance(cand.resume_json, str):
+            try:
+                parsed = json.loads(cand.resume_json)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
     mktg = (
         db.query(CandidateMarketingORM)
         .filter(CandidateMarketingORM.candidate_id == candidate_id)
@@ -860,15 +897,14 @@ def get_candidate_resume_json(db: Session, candidate_id: int) -> Optional[Dict[s
 
 
 def save_candidate_resume_json(db: Session, candidate_id: int, resume_data: Dict[str, Any]) -> bool:
-    mktg = (
-        db.query(CandidateMarketingORM)
-        .filter(CandidateMarketingORM.candidate_id == candidate_id)
-        .order_by(desc(CandidateMarketingORM.id))
+    cand = (
+        db.query(CandidateORM)
+        .execution_options(include_guests=True)
+        .filter(CandidateORM.id == candidate_id)
         .first()
     )
-    if mktg:
-        mktg.candidate_json = resume_data
-        mktg.last_mod_datetime = datetime.utcnow()
-        db.commit()
-        return True
-    return False
+    if not cand:
+        return False
+    cand.resume_json = resume_data
+    db.commit()
+    return True

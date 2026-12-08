@@ -4303,9 +4303,6 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
-          },
-          {
             "HTTPBearer": []
           }
         ]
@@ -22922,8 +22919,8 @@
         "tags": [
           "AI Prep Setup"
         ],
-        "summary": "Get Current User",
-        "operationId": "get_current_user_api_setup_me_get",
+        "summary": "Get Setup User",
+        "operationId": "get_setup_user_api_setup_me_get",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -23061,6 +23058,28 @@
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
                 }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "AI Prep Setup"
+        ],
+        "summary": "Delete Resume",
+        "operationId": "delete_resume_api_setup_resume_delete",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           }
@@ -24409,6 +24428,25 @@
               ],
               "title": "Status"
             }
+          },
+          {
+            "name": "user_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by user type: candidate, guest, or all",
+              "default": "candidate",
+              "title": "User Type"
+            },
+            "description": "Filter by user type: candidate, guest, or all"
           },
           {
             "name": "limit",
@@ -26994,6 +27032,25 @@
             }
           },
           {
+            "name": "user_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by user type: candidate, guest, or all",
+              "default": "candidate",
+              "title": "User Type"
+            },
+            "description": "Filter by user type: candidate, guest, or all"
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -28868,6 +28925,17 @@
               }
             ],
             "title": "Candidate Email"
+          },
+          "is_guest": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Guest"
           },
           "score": {
             "anyOf": [
@@ -47631,6 +47699,18 @@
             "type": "boolean",
             "title": "Is Configured",
             "description": "True if a valid LLM key is ready"
+          },
+          "has_credits": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Has Credits",
+            "description": "True if the key has available quota/tokens; False if quota is 0/exhausted"
           },
           "provider": {
             "anyOf": [
