@@ -284,7 +284,12 @@ def update_candidate(candidate_id: int, candidate_data: dict):
     invalidate_cache("metrics")
     db: Session = SessionLocal()
     try:
-        candidate = db.query(CandidateORM).filter(CandidateORM.id == candidate_id).first()
+        candidate = (
+            db.query(CandidateORM)
+            .execution_options(include_guests=True)
+            .filter(CandidateORM.id == candidate_id)
+            .first()
+        )
         if not candidate:
             raise HTTPException(status_code=404, detail="Candidate not found")
 
