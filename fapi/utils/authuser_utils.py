@@ -136,10 +136,20 @@ def update_user(db: Session, user_id: int, user: AuthUserUpdate):
             )
             db.add(new_employee)
 
+    effective_role = role_val if role_val is not None else old_role
+    if effective_role == "candidate" and db_user.uname:
+        from fapi.utils.candidate_utils import ensure_candidate_for_user
+        ensure_candidate_for_user(db, db_user, auto_complete_enrollment=(old_role == "guest"))
+
     db_user.lastmoddatetime = datetime.utcnow()
 
     db.commit()
     db.refresh(db_user)
+    try:
+        from fapi.auth import cache as auth_mem_cache
+        auth_mem_cache.pop(db_user.uname, None)
+    except Exception:
+        pass
     return clean_dates(db_user)
 
 

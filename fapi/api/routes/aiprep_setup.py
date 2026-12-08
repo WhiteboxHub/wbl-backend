@@ -30,7 +30,7 @@ async def sync_from_wbl(data: SyncFromWblRequest, _auth=Depends(get_current_user
     return await aiprep_setup_utils.sync_from_wbl_logic(data, db)
 
 @router.get("/me")
-def get_current_user(current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
+def get_setup_user(current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
     return aiprep_setup_utils.get_current_user_logic(current_user.uname, db)
 
 @router.get("/setup-status")
@@ -54,6 +54,10 @@ def get_resume(current_user=Depends(enforce_access), _auth=Depends(get_current_u
 @router.put("/resume")
 def update_resume(body: ResumeCreate, current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
     return aiprep_setup_utils.update_resume_logic(body, current_user.uname, db)
+
+@router.delete("/resume")
+def delete_resume(current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
+    return aiprep_setup_utils.delete_resume_logic(current_user.uname, db)
 
 @router.post("/api-keys", status_code=201)
 def add_api_key(body: APIKeyCreate, current_user=Depends(enforce_access), _auth=Depends(get_current_user), db: Session = Depends(get_db)):
