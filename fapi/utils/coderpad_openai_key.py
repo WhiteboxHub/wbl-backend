@@ -902,6 +902,16 @@ def finish_setup_for_user(
 ) -> Dict[str, Any]:
     from fapi.utils.llm_provider_registry import provider_registry
     candidate_id = _candidate_id_for_user(db, current_user)
+    from fapi.ai_prep.clients import ollama_browser_bridge as bridge
+    if bridge.enabled():
+        try:
+            model = bridge.configured_model(candidate_id)
+            if model:
+                if bridge.ready(candidate_id, model):
+                    return {"setup_complete": True}
+                return {"setup_complete": False, "error": "Local Ollama disconnected. Validate again."}
+        except Exception:
+            return {"setup_complete": False, "error": "Local inference bridge unavailable."}
     
     keys = (
         db.query(CandidateLlmApiKeyORM)

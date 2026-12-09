@@ -244,7 +244,7 @@ async def run_evaluation(
     """
     eval_engine = EvalEngine()
 
-    api_key: str = llm_config["api_key"]
+    api_key: str = llm_config.get("api_key") or ""
     provider: Optional[str] = llm_config.get("provider")
     model: Optional[str] = llm_config.get("model")
     is_video_mode: bool = bool(video_telemetry.get("is_video_mode", False))
@@ -265,6 +265,41 @@ async def run_evaluation(
     if assessment_type == "TECHNICAL" and questions and len(questions) > 5:
         eval_max_tokens = 16384
         eval_timeout_seconds = 300.0  # 5 minutes for large multi-question technical evaluation
+
+    if provider == "OllamaBrowser":
+        from fapi.ai_prep.clients import ollama_browser_bridge as bridge
+        if not bridge.enabled():
+            raise RuntimeError("Local development evaluation disabled.")
+        if assessment_type == "INTRO":
+            from fapi.ai_prep.core.llm_evaluation.local_intro import compact_intro_prompt, intro_schema
+            transcript_prompt = dict(transcript_prompt, system_prompt=compact_intro_prompt(),
+                                     json_schema=intro_schema())
+        results_map = {}
+        for label, prompt in (("transcript_eval", transcript_prompt),
+                              ("audio_eval", audio_prompt if can_eval_audio else None),
+                              ("video_eval", video_prompt if is_video_mode else None)):
+            if prompt:
+                schema = prompt.get("json_schema")
+                limit = 4096 if schema else eval_max_tokens
+                try:
+                    raw = await bridge.infer(
+                        candidate_id, model, prompt["system_prompt"], prompt["user_prompt"],
+                        limit, 720.0, json_schema=schema)
+                    if schema:
+                        import json
+                        from jsonschema import validate
+                        validate(json.loads(raw), schema)
+                    _validate_response(label, raw)
+                    results_map[label] = raw
+                except Exception as exc:
+                    if label == "transcript_eval":
+                        raise RuntimeError(f"Local transcript evaluation failed: {type(exc).__name__}: {str(exc)[:500]}") from exc
+                    logger.warning("Local optional evaluation failed: %s: %s", label, type(exc).__name__)
+                    results_map[label] = exc
+        result = _assemble_evaluation_results(results_map, can_eval_audio, audio_telemetry, is_video_mode, eval_engine)
+        result["transcript_evaluation"]["evaluation_source"] = "browser_ollama_unverified"
+        result["transcript_evaluation"]["evaluation_model"] = model
+        return result
 
     call_labels: List[str] = ["transcript_eval"]
     coroutines = [

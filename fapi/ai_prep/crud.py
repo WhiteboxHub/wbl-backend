@@ -766,6 +766,22 @@ def update_question(db: Session, question_id: int, question_in: Dict[str, Any]) 
 
 def check_candidate_llm_key(db: Session, candidate_id: int) -> Dict[str, Any]:
     """Checks whether the candidate has a configured, active LLM key."""
+    from fapi.ai_prep.clients import ollama_browser_bridge as bridge
+    if bridge.enabled():
+        try:
+            model = bridge.configured_model(candidate_id)
+            if model:
+                connected = bridge.ready(candidate_id, model)
+                return {"status": "valid" if connected else "failure",
+                        "is_configured": connected, "provider": "OllamaBrowser",
+                        "model": model, "voice_enabled": False,
+                        "has_credits": connected,
+                        "message": "Local Ollama ready (development assessment)." if connected else "Local Ollama disconnected. Open My LLM Setup and validate again.",
+                        "available_models": [model]}
+        except Exception:
+            return {"status": "failure", "is_configured": False,
+                    "provider": None, "voice_enabled": False,
+                    "message": "Local browser inference service unavailable.", "available_models": []}
     key_row = (
         db.query(CandidateLlmApiKeyORM)
         .filter(CandidateLlmApiKeyORM.candidate_id == candidate_id)
@@ -797,6 +813,8 @@ def check_candidate_llm_key(db: Session, candidate_id: int) -> Dict[str, Any]:
 
 def get_candidate_llm_config(db: Session, candidate_id: int) -> Dict[str, Any]:
     cfg = check_candidate_llm_key(db, candidate_id)
+    if cfg.get("provider") == "OllamaBrowser":
+        return cfg
     if cfg.get("is_configured"):
         key_row = (
             db.query(CandidateLlmApiKeyORM)

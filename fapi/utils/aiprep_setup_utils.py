@@ -851,6 +851,14 @@ def get_setup_status_logic(user_email: str, db):
         )
         resume_exists = cand_resume_exists or mktg_resume_exists
         keys_exist = db.query(CandidateLlmApiKeyORM.id).filter(CandidateLlmApiKeyORM.candidate_id == candidate_id).first() is not None
+        from fapi.ai_prep.clients import ollama_browser_bridge as bridge
+        if bridge.enabled():
+            try:
+                model = bridge.configured_model(candidate_id)
+                if model:
+                    keys_exist = bridge.ready(candidate_id, model)
+            except Exception:
+                keys_exist = False
         return {
             "resume_uploaded": resume_exists,
             "api_keys_configured": keys_exist,

@@ -456,7 +456,7 @@ def _verify_prerequisites(db: Session, candidate_id: int):
 
     errors = []
     if not llm_status["is_configured"]:
-        errors.append("Active LLM API Key is missing or invalid in 'My LLM Setup'.")
+        errors.append(llm_status.get("message") or "Active LLM API Key is missing or invalid in 'My LLM Setup'.")
     else:
         # Check if the active key has tokens/quota remaining
         llm_cfg = crud.get_candidate_llm_config(db, candidate_id)
@@ -653,6 +653,13 @@ def candidate_create_assessment_logic(
     except Exception:
         pass
     _verify_prerequisites(db, resolved_candidate_id)
+    selected_config = crud.get_candidate_llm_config(db, resolved_candidate_id)
+    assessment_consent = dict(payload.consent or {})
+    assessment_consent.pop("local_evaluation_model", None)
+    assessment_consent.pop("evaluation_source", None)
+    if selected_config.get("provider") == "OllamaBrowser":
+        assessment_consent["evaluation_source"] = "browser_ollama_unverified"
+        assessment_consent["local_evaluation_model"] = selected_config["model"]
 
     assessment_type_str = (
         payload.assessment_type.value
@@ -713,7 +720,7 @@ def candidate_create_assessment_logic(
         job_description=payload.job_description,
         ip_address=ip_address,
         user_agent=user_agent,
-        consent=payload.consent,
+        consent=assessment_consent,
     )
 
     # Step 3: Persist the selected question snapshot into ai_prep_assessment_data.
@@ -2249,7 +2256,13 @@ async def candidate_submit_assessment_logic(
                         }
                         target_media = "direct_transcript.webm"
                     else:
-                        resolved_consent = (getattr(payload, "consent", None) or assessment_consent or {})
+                        resolved_consent = dict(assessment_consent)
+                        submitted_consent = getattr(payload, "consent", None)
+                        if isinstance(submitted_consent, dict):
+                            resolved_consent.update({
+                                key: value for key, value in submitted_consent.items()
+                                if key not in ("evaluation_source", "local_evaluation_model")
+                            })
                         with SessionLocal() as worker_db:
                             multi_q_res = await _process_multi_question_audio_batch(
                                 db=worker_db,
@@ -2616,9 +2629,13 @@ async def candidate_submit_assessment_logic(
 
     else:
         submitted_consent = getattr(payload, "consent", None)
-        if submitted_consent and isinstance(submitted_consent, dict):
-            assessment.consent = submitted_consent
-        resolved_consent = (submitted_consent or assessment.consent or {})
+        resolved_consent = dict(assessment.consent or {})
+        if isinstance(submitted_consent, dict):
+            resolved_consent.update({
+                key: value for key, value in submitted_consent.items()
+                if key not in ("evaluation_source", "local_evaluation_model")
+            })
+            assessment.consent = resolved_consent
         multi_q_res = await _process_multi_question_audio_batch(
             db=db,
             assessment_id=assessment.id,
@@ -3089,6 +3106,12 @@ async def _run_evaluation_background(assessment_id: int, candidate_id: int) -> N
             resume_json = crud.get_candidate_resume_json(db, candidate_id)
 
             llm_config = crud.get_candidate_llm_config(db, candidate_id)
+            consent = assessment.consent or {}
+            if consent.get("evaluation_source") == "browser_ollama_unverified":
+                llm_config = {"is_configured": True, "provider": "OllamaBrowser",
+                              "model": consent.get("local_evaluation_model")}
+            elif llm_config and llm_config.get("provider") == "OllamaBrowser":
+                raise ValueError("Assessment was not created as a local development assessment.")
             if not llm_config or not isinstance(llm_config, dict) or not llm_config.get("is_configured"):
                 logger.error(
                     "[LLMOrchestrator Worker] Candidate %d has no valid LLM API key configured.",

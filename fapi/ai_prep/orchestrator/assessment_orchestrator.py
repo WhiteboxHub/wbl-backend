@@ -163,6 +163,12 @@ def _load_assessment_context(
 
     # Load candidate LLM config
     llm_config = crud.get_candidate_llm_config(db, candidate_id)
+    consent = assessment.consent or {}
+    if consent.get("evaluation_source") == "browser_ollama_unverified":
+        llm_config = {"is_configured": True, "provider": "OllamaBrowser",
+                      "model": consent.get("local_evaluation_model")}
+    elif llm_config and llm_config.get("provider") == "OllamaBrowser":
+        raise ValueError("Assessment was not created as a local development assessment.")
 
     # Load resume JSON for context enrichment
     resume_json = crud.get_candidate_resume_json(db, candidate_id)
@@ -255,7 +261,8 @@ async def run_full_evaluation(
 
     # Step 2: Validate LLM config is available
     llm_config = ctx.get("llm_config")
-    if openai_api_key and (not llm_config or not llm_config.get("api_key")):
+    is_local = bool(llm_config and llm_config.get("provider") == "OllamaBrowser")
+    if not is_local and openai_api_key and (not llm_config or not llm_config.get("api_key")):
         llm_config = {"is_configured": True, "api_key": openai_api_key, "provider": "openai"}
         ctx["llm_config"] = llm_config
 
@@ -263,7 +270,7 @@ async def run_full_evaluation(
         not llm_config
         or not isinstance(llm_config, dict)
         or not llm_config.get("is_configured")
-        or not llm_config.get("api_key")
+        or (not is_local and not llm_config.get("api_key"))
     ):
         await asyncio.to_thread(_update_status_worker, "FAILED")
         stream_manager.publish_progress(
