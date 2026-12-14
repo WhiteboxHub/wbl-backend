@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, Request, HTTPException
+import logging
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, HTTPException
 from sqlalchemy.orm import Session
 from fapi.db.database import SessionLocal, get_db
 from fapi.db.schemas import UserRegistration
@@ -9,11 +10,27 @@ from fapi.utils.recaptcha_utils import verify_recaptcha_token, ReCAPTCHAVerifica
 
 
 router = APIRouter()
+logger = logging.getLogger("wbl")
 
+
+def _send_registration_emails_safe(user_email: str, user_name: str, user_phone: str) -> None:
+    try:
+        send_email_to_user(
+            user_email=user_email,
+            user_name=user_name,
+            user_phone=user_phone,
+        )
+    except Exception as exc:
+        logger.warning(f"Non-fatal registration email failure for {user_email}: {exc}")
 
 
 @router.post("/signup")
-async def register_user_api(request: Request, user: UserRegistration, db: Session = Depends(get_db)):
+async def register_user_api(
+    request: Request,
+    user: UserRegistration,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     # Verify reCAPTCHA token first
     try:
         recaptcha_result = await verify_recaptcha_token(user.recaptcha_token)
@@ -25,10 +42,11 @@ async def register_user_api(request: Request, user: UserRegistration, db: Sessio
 
     create_user_and_lead(db, user)
 
-    send_email_to_user(
+    background_tasks.add_task(
+        _send_registration_emails_safe,
         user_email=user.uname,
         user_name=f"{user.firstname or ''} {user.lastname or ''}".strip(),
-        user_phone=user.phone
+        user_phone=user.phone,
     )
 
     return {"message": "User registered successfully. Confirmation email sent to the user and admin."}

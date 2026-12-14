@@ -19,6 +19,7 @@ class AuthUserRoleEnum(str, enum.Enum):
     admin = 'admin'
     employee = 'employee'
     candidate = 'candidate'
+    guest = 'guest'
 
 
 class EmploymentModeEnum(str, enum.Enum):

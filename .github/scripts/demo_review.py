@@ -59,6 +59,16 @@ def is_excluded_file(filepath: str, repo_path: str, patterns):
     return False
 
 VALID_AUTH_DEPENDENCIES = ['get_current_user', 'require_admin', 'require_staff', 'staff_or_admin_required', 'enforce_access']
+PUBLIC_AUTH_ROUTE_PATHS = {
+    '/signup',
+    '/login',
+    '/token',
+    '/google_login/',
+    '/google_users/',
+    '/check_user/',
+    '/check_user_direct/',
+    '/verify_google_token/',
+}
 
 BUG_REPORT_SCHEMA = {
     "type": "object",
@@ -221,11 +231,15 @@ def run_static_analysis(f, lines, modified_public_apis):
                         })
                     
                     is_endpoint = False
+                    is_public_auth_endpoint = False
                     for dec in node.decorator_list:
                         if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr in ('get', 'post', 'put', 'delete', 'patch'):
                             is_endpoint = True
+                            if dec.args and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str):
+                                if dec.args[0].value in PUBLIC_AUTH_ROUTE_PATHS:
+                                    is_public_auth_endpoint = True
                             break
-                    if is_endpoint:
+                    if is_endpoint and not is_public_auth_endpoint:
                         has_auth = False
                         for arg in getattr(node.args, 'args', []) + getattr(node.args, 'kwonlyargs', []):
                             if arg.arg in VALID_AUTH_DEPENDENCIES: has_auth = True

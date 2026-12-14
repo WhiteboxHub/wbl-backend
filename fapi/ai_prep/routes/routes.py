@@ -324,6 +324,7 @@ def employee_check_candidate_resume_route(
 def employee_list_assessments_table(
     candidate_id: Optional[int] = Query(None, description="Filter by candidate ID"),
     status_filter: Optional[str] = Query(None, alias="status"),
+    user_type: Optional[str] = Query("candidate", description="Filter by user type: candidate, guest, or all"),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     _staff: AuthUserORM = Depends(staff_or_admin_required),
@@ -334,6 +335,7 @@ def employee_list_assessments_table(
         db=db,
         candidate_id=candidate_id,
         status_filter=status_filter,
+        user_type=user_type,
         limit=limit,
         offset=offset,
     )

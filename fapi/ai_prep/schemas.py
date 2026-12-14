@@ -430,6 +430,7 @@ class AssessmentListItem(BaseModel):
     candidate_id: Optional[int] = None
     candidate_name: Optional[str] = None
     candidate_email: Optional[str] = None
+    is_guest: Optional[bool] = None
     score: Optional[float] = None
     assessment_type: str
     media_type: str
@@ -457,6 +458,7 @@ class AssessmentDetailResponse(BaseModel):
     candidate_id: int
     candidate_name: Optional[str] = None
     candidate_email: Optional[str] = None
+    is_guest: Optional[bool] = None
     score: Optional[float] = None
     assessment_type: str
     media_type: str

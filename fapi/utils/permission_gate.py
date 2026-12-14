@@ -26,6 +26,7 @@ ALLOWED_GET_PREFIXES = {
     "/api/automation-workflow",
     "/api/candidates/track-clicks-batch",
     "/api/setup",
+    "/api/github-classroom-repos",
 }
 
 
@@ -50,12 +51,116 @@ ALLOWED_DELETE_PREFIXES = {
     "/api/setup",
 }
 
+GUEST_ALLOWED_EXACT_GET_PATHS = {
+    "/api/course-content",
+    "/api/course-contents",
+    "/api/batches",
+    "/api/recording",
+    "/api/materials",
+    "/api/github-classroom-repos",
+    "/api/user_dashboard",
+    "/api/coderpad/llm-providers",
+    "/api/llm/providers",
+}
+
+GUEST_ALLOWED_GET_PREFIXES = (
+    "/api/course-content/",
+    "/api/course-contents/",
+    "/api/setup",
+    "/api/coderpad/me/llm-keys",
+    "/api/aiprep/candidate/",
+    "/api/aiprep/candidates/",
+    "/api/aiprep/assessments",
+    "/api/aiprep/assessment-types",
+    "/api/aiprep/assessment_types",
+    "/api/aiprep/llm-keys",
+    "/api/aiprep/llm_keys",
+    "/api/aiprep/resume-status",
+    "/api/aiprep/resume_status",
+    "/api/aiprep/media/chunk-status",
+    "/aiprep/candidate/",
+    "/aiprep/candidates/",
+    "/aiprep/assessments",
+    "/aiprep/assessment-types",
+    "/aiprep/assessment_types",
+    "/aiprep/llm-keys",
+    "/aiprep/llm_keys",
+    "/aiprep/resume-status",
+    "/aiprep/resume_status",
+    "/aiprep/media/chunk-status",
+)
+
+GUEST_ALLOWED_POST_PREFIXES = (
+    "/api/setup/",
+    "/api/coderpad/me/llm-keys",
+    "/api/coderpad/me/finish-setup",
+    "/api/llm/providers/",
+    "/api/aiprep/candidates/",
+    "/api/aiprep/candidate/assessments/",
+    "/api/aiprep/assessments/",
+    "/api/aiprep/media/upload",
+    "/aiprep/candidates/",
+    "/aiprep/candidate/assessments/",
+    "/aiprep/assessments/",
+    "/aiprep/media/upload",
+)
+
+GUEST_ALLOWED_PUT_PREFIXES = (
+    "/api/setup/resume",
+    "/api/coderpad/me/llm-keys",
+    "/api/aiprep/candidates/",
+    "/aiprep/candidates/",
+)
+
+GUEST_ALLOWED_PATCH_PREFIXES = (
+    "/api/coderpad/me/llm-keys",
+    "/api/aiprep/assessments/",
+    "/aiprep/assessments/",
+)
+
+GUEST_ALLOWED_DELETE_PREFIXES = (
+    "/api/setup/resume",
+    "/api/setup/api-keys",
+    "/api/coderpad/me/llm-keys",
+)
+
+GUEST_BLOCKED_AIPREP_PREFIXES = (
+    "/api/aiprep/employee/",
+    "/api/aiprep/media/storage-info",
+    "/api/aiprep/questions",
+    "/api/aiprep/audio-engine/",
+    "/aiprep/employee/",
+    "/aiprep/media/storage-info",
+    "/aiprep/questions",
+    "/aiprep/audio-engine/",
+)
+
+
+def _matches_prefix(path: str, prefixes: tuple[str, ...]) -> bool:
+    for prefix in prefixes:
+        if prefix.endswith("/"):
+            if path.startswith(prefix):
+                return True
+        elif path == prefix or path.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _get_role_str(user) -> str:
+    if not user:
+        return ""
+    role = getattr(user, "role", None)
+    if hasattr(role, "value"):
+        role = role.value
+    return str(role).lower().strip() if role else ""
+
+
 def _is_admin(user) -> bool:
     if not user:
         return False
     uname = (getattr(user, "uname", None) or getattr(user, "username", "") or "").lower()
     return (
-        getattr(user, "role", None) == "admin"
+        _get_role_str(user) == "admin"
         or getattr(user, "is_admin", False)
         or uname == "admin"
     )
@@ -63,7 +168,13 @@ def _is_admin(user) -> bool:
 def _is_employee(user) -> bool:
     if not user:
         return False
-    return getattr(user, "role", None) == "employee" or getattr(user, "is_employee", False)
+    return _get_role_str(user) == "employee" or getattr(user, "is_employee", False)
+
+
+def _is_guest(user) -> bool:
+    if not user:
+        return False
+    return _get_role_str(user) == "guest"
 
 def get_optional_current_user(request: Request, db: Session = Depends(get_db)):
     """Resolve the user without turning unexpected backend failures into anonymous access.
@@ -77,6 +188,16 @@ def get_optional_current_user(request: Request, db: Session = Depends(get_db)):
         if exc.status_code == status.HTTP_401_UNAUTHORIZED:
             return None
         raise
+
+def block_guest_access(current_user=Depends(get_optional_current_user)):
+    """Reject authenticated guest users on routers not guarded by enforce_access."""
+    if _is_guest(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Guest users do not have permission to access this resource.",
+        )
+    return current_user
+
 
 def enforce_access(request: Request, current_user=Depends(get_optional_current_user)):
     method = request.method.upper()
@@ -108,6 +229,30 @@ def enforce_access(request: Request, current_user=Depends(get_optional_current_u
                     detail="Employees do not have permission to modify this resource."
                 )
         return current_user
+
+    if _is_guest(current_user):
+        if _matches_prefix(path, GUEST_BLOCKED_AIPREP_PREFIXES):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Guest users do not have permission to access this resource.",
+            )
+        if method in ("GET", "HEAD") and (
+            path in GUEST_ALLOWED_EXACT_GET_PATHS
+            or _matches_prefix(path, GUEST_ALLOWED_GET_PREFIXES)
+        ):
+            return current_user
+        if method == "POST" and _matches_prefix(path, GUEST_ALLOWED_POST_PREFIXES):
+            return current_user
+        if method == "PUT" and _matches_prefix(path, GUEST_ALLOWED_PUT_PREFIXES):
+            return current_user
+        if method == "PATCH" and _matches_prefix(path, GUEST_ALLOWED_PATCH_PREFIXES):
+            return current_user
+        if method == "DELETE" and _matches_prefix(path, GUEST_ALLOWED_DELETE_PREFIXES):
+            return current_user
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Guest users do not have permission to access this resource.",
+        )
 
     # Authenticated learners may use CoderPad and AI Prep Tool.
     if path in ("/api/coderpad", "/api/aiprep", "/aiprep") or path.startswith(("/api/coderpad/", "/api/aiprep/", "/aiprep/")):

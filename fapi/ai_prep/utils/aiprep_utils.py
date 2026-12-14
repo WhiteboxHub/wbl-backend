@@ -226,9 +226,9 @@ def _resolve_candidate_id(
         or uname == "admin"
     )
 
-    # 1. Parse requested_id if provided
+    # 1. Parse requested_id if provided ("me" resolves cleanly to the authenticated user)
     req_int: Optional[int] = None
-    if requested_id is not None:
+    if requested_id is not None and str(requested_id).strip().lower() != "me":
         try:
             req_int = int(requested_id)
         except (ValueError, TypeError):
@@ -239,9 +239,10 @@ def _resolve_candidate_id(
         if req_int is not None:
             return req_int
 
-    # 3. For Candidates: Authenticate by email (case-insensitive) across primary and secondary emails
+    # 3. For Candidates & Guests: Authenticate by email (case-insensitive) across primary and secondary emails
     candidate = (
         db.query(CandidateORM)
+        .execution_options(include_guests=True)
         .filter(
             or_(
                 func.lower(CandidateORM.email) == uname,
@@ -276,7 +277,7 @@ def _check_candidate_llm_db(db: Session, candidate_id: int) -> Dict[str, Any]:
 
 def _check_candidate_resume_db(db: Session, candidate_id: int) -> Dict[str, Any]:
     """Queries candidate_marketing and candidate tables dynamically."""
-    cand = db.query(CandidateORM).filter(CandidateORM.id == candidate_id).first()
+    cand = db.query(CandidateORM).execution_options(include_guests=True).filter(CandidateORM.id == candidate_id).first()
     candidate_name = cand.full_name if (cand and cand.full_name) else f"Candidate #{candidate_id}"
 
     mktg = (
@@ -286,14 +287,15 @@ def _check_candidate_resume_db(db: Session, candidate_id: int) -> Dict[str, Any]
         .first()
     )
 
-    has_resume = bool(mktg and mktg.resume_url)
+    has_resume = bool((cand and cand.resume_json) or (mktg and mktg.resume_url))
     parsed_json = None
-    if mktg and mktg.candidate_json:
-        if isinstance(mktg.candidate_json, dict):
-            parsed_json = mktg.candidate_json
-        elif isinstance(mktg.candidate_json, str):
+    raw_json = cand.resume_json if (cand and cand.resume_json is not None) else (mktg.candidate_json if mktg else None)
+    if raw_json:
+        if isinstance(raw_json, dict):
+            parsed_json = raw_json
+        elif isinstance(raw_json, str):
             try:
-                parsed_json = json.loads(mktg.candidate_json)
+                parsed_json = json.loads(raw_json)
             except Exception:
                 parsed_json = None
 
@@ -540,7 +542,7 @@ def assessment_readiness_precheck_logic(
     """
     resolved_id = _resolve_candidate_id(db, current_user, requested_id=candidate_id)
 
-    cand = db.query(CandidateORM).filter(CandidateORM.id == resolved_id).first()
+    cand = db.query(CandidateORM).execution_options(include_guests=True).filter(CandidateORM.id == resolved_id).first()
     if not cand:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -780,7 +782,7 @@ def candidate_list_assessments_logic(
     - Staff / Admin users can view any candidate's assessments.
     """
     resolved_candidate_id = _resolve_candidate_id(db, current_user, requested_id=candidate_id)
-    cand = db.query(CandidateORM).filter(CandidateORM.id == resolved_candidate_id).first()
+    cand = db.query(CandidateORM).execution_options(include_guests=True).filter(CandidateORM.id == resolved_candidate_id).first()
     if not cand:
         raise HTTPException(status_code=404, detail="Candidate not found.")
     candidate_name = cand.full_name if (cand and cand.full_name) else None
@@ -3179,7 +3181,7 @@ def employee_check_candidate_resume_logic(db: Session, candidate_id: int) -> Res
 
 def employee_check_candidate_pre_check_logic(db: Session, candidate_id: int) -> PreAssessmentCheckResponse:
     """Employee checks combined eligibility dynamically from DB."""
-    cand = db.query(CandidateORM).filter(CandidateORM.id == candidate_id).first()
+    cand = db.query(CandidateORM).execution_options(include_guests=True).filter(CandidateORM.id == candidate_id).first()
     if not cand:
         raise HTTPException(status_code=404, detail=f"Candidate with ID {candidate_id} not found.")
     llm_check = _check_candidate_llm_db(db, candidate_id)
@@ -3203,11 +3205,21 @@ def employee_list_assessments_table_logic(
     db: Session,
     candidate_id: Optional[int] = None,
     status_filter: Optional[str] = None,
+    user_type: Optional[str] = "candidate",
     limit: int = 50,
     offset: int = 0,
 ) -> AssessmentListResponse:
     """Employee/Admin Grid: lists all candidate assessments from DB with filtering."""
-    query = db.query(AiPrepAssessmentORM)
+    query = (
+        db.query(AiPrepAssessmentORM)
+        .join(CandidateORM, CandidateORM.id == AiPrepAssessmentORM.candidate_id)
+        .execution_options(include_guests=True)
+    )
+    normalized_user_type = (user_type or "candidate").strip().lower()
+    if normalized_user_type == "guest":
+        query = query.filter(CandidateORM.is_guest == True)
+    elif normalized_user_type == "candidate":
+        query = query.filter(CandidateORM.is_guest == False)
     if candidate_id:
         query = query.filter(AiPrepAssessmentORM.candidate_id == candidate_id)
     if status_filter:
@@ -3219,7 +3231,12 @@ def employee_list_assessments_table_logic(
     candidate_ids = {a.candidate_id for a in items if a.candidate_id is not None}
     cand_map = {}
     if candidate_ids:
-        candidates = db.query(CandidateORM).filter(CandidateORM.id.in_(candidate_ids)).all()
+        candidates = (
+            db.query(CandidateORM)
+            .execution_options(include_guests=True)
+            .filter(CandidateORM.id.in_(candidate_ids))
+            .all()
+        )
         cand_map = {c.id: c for c in candidates}
 
     result_items = []
@@ -3227,6 +3244,7 @@ def employee_list_assessments_table_logic(
         cand = cand_map.get(a.candidate_id)
         candidate_name = cand.full_name if (cand and cand.full_name) else None
         candidate_email = cand.email if (cand and cand.email) else None
+        is_guest = bool(cand.is_guest) if cand else None
         score = a.report_record.overall_score if a.report_record else None
 
         result_items.append(
@@ -3236,6 +3254,7 @@ def employee_list_assessments_table_logic(
                 candidate_id=a.candidate_id,
                 candidate_name=candidate_name,
                 candidate_email=candidate_email,
+                is_guest=is_guest,
                 score=score,
                 assessment_type=a.assessment_type,
                 media_type=a.media_type,
@@ -3256,7 +3275,7 @@ def employee_list_assessments_table_logic(
 
 def employee_list_candidate_assessments_logic(db: Session, candidate_id: int) -> AssessmentListResponse:
     """Employee view of assessment history for any specific candidate ID."""
-    cand = db.query(CandidateORM).filter(CandidateORM.id == candidate_id).first() if candidate_id else None
+    cand = db.query(CandidateORM).execution_options(include_guests=True).filter(CandidateORM.id == candidate_id).first() if candidate_id else None
     candidate_name = cand.full_name if (cand and cand.full_name) else None
     candidate_email = cand.email if (cand and cand.email) else None
 

@@ -1,8 +1,8 @@
 # wbl-backend/fapi/db/database.py
 import os
 from dotenv import load_dotenv
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker, Session, with_loader_criteria
 from urllib.parse import quote
 
 
@@ -48,3 +48,23 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _exclude_guest_candidates(execute_state):
+    """Automatically exclude CandidateORM.is_guest == True from all ORM SELECTs
+    unless .execution_options(include_guests=True) is explicitly passed."""
+    if (
+        execute_state.is_select
+        and not execute_state.is_column_load
+        and not execute_state.is_relationship_load
+        and not execute_state.execution_options.get("include_guests", False)
+    ):
+        from fapi.db.models import CandidateORM
+        execute_state.statement = execute_state.statement.options(
+            with_loader_criteria(
+                CandidateORM,
+                lambda cls: cls.is_guest == False,
+                include_aliases=True,
+            )
+        )
