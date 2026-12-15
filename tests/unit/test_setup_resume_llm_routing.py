@@ -72,7 +72,7 @@ def test_guest_mode_setup_resume_openrouter_free_and_openai_paid():
                  patch.object(aiprep_setup_utils, "_save_candidate_resume_json", side_effect=lambda _d, _cid, r: r), \
                  patch("fapi.utils.encryption_utils.decrypt_api_key", return_value=raw_key), \
                  patch("fapi.ai_prep.clients.llm_client._execute_http_post", new_callable=AsyncMock, return_value=ok_resp) as mock_post, \
-                 patch("threading.Thread"):
+                 patch.object(aiprep_setup_utils, "extract_latest_company_bg"):
                 resp = client.post(
                     "/api/setup/resume",
                     files={"file": ("resume.pdf", io.BytesIO(b"%PDF-1.4 fake"), "application/pdf")},
@@ -121,7 +121,7 @@ def test_candidate_mode_marketing_upload_resume_openrouter_and_openai(
     with patch.object(aiprep_setup_utils, "parse_resume", return_value="Regular Candidate experience"), \
          patch("fapi.utils.encryption_utils.decrypt_api_key", return_value=raw_key), \
          patch("fapi.ai_prep.clients.llm_client._execute_http_post", new_callable=AsyncMock, return_value=ok_resp) as mock_post, \
-         patch("threading.Thread"):
+         patch.object(aiprep_setup_utils, "extract_latest_company_bg"):
         result = asyncio.run(candidate_dashboard_utils.upload_candidate_resume(db=db, candidate_id=301, file=upload_file))
 
     assert result["candidate_json"]["basics"]["name"] == "Regular Candidate"
@@ -148,15 +148,13 @@ def test_process_resume_parsing_prioritizes_active_keys_over_invalid_default():
     with patch.object(aiprep_setup_utils, "parse_resume", return_value="Resume text"), \
          patch("fapi.utils.encryption_utils.decrypt_api_key", side_effect=decrypt_side_effect), \
          patch("fapi.ai_prep.clients.llm_client._execute_http_post", new_callable=AsyncMock, return_value=ok_resp) as mock_post, \
-         patch("threading.Thread"):
-        res = asyncio.run(
-            aiprep_setup_utils.process_resume_parsing(
-                content=b"fake",
-                filename="cv.pdf",
-                candidate_id=10,
-                marketing_id=10,
-                db=db,
-            )
+         patch.object(aiprep_setup_utils, "extract_latest_company_bg"):
+        res = aiprep_setup_utils.process_resume_parsing(
+            content=b"fake",
+            filename="cv.pdf",
+            candidate_id=10,
+            marketing_id=10,
+            db=db,
         )
 
     assert res["basics"]["name"] == "Active First"

@@ -15,7 +15,7 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -152,8 +152,12 @@ DEFAULT_MODELS: Dict[str, str] = {
     "perplexity": "sonar-pro",
 }
 
-OPENROUTER_FREE_STT_MODEL = "fish-audio/transcribe-2-pro:free"
-OPENROUTER_FREE_EVAL_MODEL = "nvidia/nemotron-3.5-super-vl:free"
+OPENROUTER_FREE_MODELS: Dict[str, str] = {
+    "stt": "fish-audio/transcribe-2-pro:free",
+    "eval": "nvidia/nemotron-3.5-super-vl:free",
+}
+OPENROUTER_FREE_STT_MODEL = OPENROUTER_FREE_MODELS["stt"]
+OPENROUTER_FREE_EVAL_MODEL = OPENROUTER_FREE_MODELS["eval"]
 
 
 def is_openrouter_free_config(
@@ -826,7 +830,7 @@ async def _execute_http_post(
     timeout_seconds: float,
     provider: str,
     max_retries: int = 3,
-    retry_delays: Optional[list[float]] = None,
+    retry_delays: Optional[List[float]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """
     Executes an HTTP POST request asynchronously without blocking the event loop.

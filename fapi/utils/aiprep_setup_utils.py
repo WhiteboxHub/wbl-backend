@@ -159,6 +159,19 @@ def _strip_json_fences(raw_text: str) -> str:
     return cleaned.strip()
 
 
+def _run_async_coro(coro_factory):
+    """Run an async coroutine safely from synchronous code whether or not an event loop is active."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro_factory())
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, coro_factory()).result()
+
+
 def extract_latest_company_bg(
     user_id: str,
     resume_json: dict,
@@ -166,8 +179,6 @@ def extract_latest_company_bg(
     provider: str = "openai",
     model: Optional[str] = None,
 ):
-    import asyncio
-    from concurrent.futures import ThreadPoolExecutor
     from fapi.ai_prep.clients.llm_client import call_llm
     from fapi.db.database import engine
     from fapi.db.models import AiPrepToolProjectContextORM
@@ -202,8 +213,8 @@ def extract_latest_company_bg(
     try:
         resolved_provider, resolved_model = _resolve_llm_provider_and_model(provider, model, api_key)
 
-        async def _invoke():
-            return await call_llm(
+        res_str = _run_async_coro(
+            lambda: call_llm(
                 api_key=api_key,
                 provider=resolved_provider,
                 model=resolved_model,
@@ -211,14 +222,7 @@ def extract_latest_company_bg(
                 user_prompt=prompt,
                 response_format="json_object",
             )
-
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            res_str = asyncio.run(_invoke())
-        else:
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                res_str = executor.submit(asyncio.run, _invoke()).result()
+        )
 
         data = json.loads(_strip_json_fences(res_str))
         company_name     = data.get("company_name", "")
@@ -267,7 +271,7 @@ def extract_latest_company_bg(
     except Exception as e:
         logger.error(f"Background extraction failed: {str(e)}")
 
-async def process_resume_parsing(content: bytes, filename: str, candidate_id: int, marketing_id: int, db) -> dict:
+def process_resume_parsing(content: bytes, filename: str, candidate_id: int, marketing_id: int, db) -> dict:
     import tempfile
     from fapi.utils.encryption_utils import decrypt_api_key
     from fapi.ai_prep.clients.llm_client import (
@@ -340,13 +344,15 @@ async def process_resume_parsing(content: bytes, filename: str, candidate_id: in
 
         try:
             logger.info(f"Attempting parse with key {idx+1}/{len(keys)} (Provider: {provider}, Model: {model})...")
-            parsed_json_str = await call_llm(
-                api_key=decrypted_key,
-                provider=provider,
-                model=model,
-                system_prompt=system_prompt,
-                user_prompt=extracted_text,
-                response_format="json_object",
+            parsed_json_str = _run_async_coro(
+                lambda: call_llm(
+                    api_key=decrypted_key,
+                    provider=provider,
+                    model=model,
+                    system_prompt=system_prompt,
+                    user_prompt=extracted_text,
+                    response_format="json_object",
+                )
             )
             used_api_key = decrypted_key
             used_provider = provider
@@ -980,7 +986,7 @@ async def upload_resume_file_logic(file, resume_json, user_email: str, db):
                     raise HTTPException(status_code=400, detail=f"Invalid JSON file: {str(e)}")
                 updated_resume = _save_candidate_resume_json(db, candidate_id, updated_resume)
             else:
-                updated_resume = await process_resume_parsing(content, file.filename, candidate_id, candidate_id, db)
+                updated_resume = process_resume_parsing(content, file.filename, candidate_id, candidate_id, db)
                 updated_resume = _save_candidate_resume_json(db, candidate_id, updated_resume)
         elif resume_json:
             try:
