@@ -8,7 +8,6 @@ with open(os.path.join(os.path.dirname(__file__), "resume_parser_prompt.txt"), "
     RESUME_PARSER_SYSTEM_PROMPT = f.read()
 
 from fapi.db.database import get_db
-from fapi.utils.llm_service import call_llm_with_context
 from fastapi import HTTPException
 from fapi.db.models import CandidateORM, CandidateMarketingORM, CandidateLlmApiKeyORM
 
@@ -101,11 +100,78 @@ def generate_fallback_template(candidate_name: str, candidate_email: str, candid
         ]
     }
 
-def extract_latest_company_bg(user_id: str, resume_json: dict, api_key: str, provider: str = "openai"):
+def _resolve_llm_provider_and_model(
+    provider_name: Optional[str],
+    model_name: Optional[str],
+    api_key: str,
+) -> tuple[str, Optional[str]]:
+    """Normalize stored provider/model and enforce OpenRouter Free mode when applicable."""
+    from fapi.ai_prep.clients.llm_client import (
+        DEFAULT_MODELS,
+        detect_provider_from_key,
+        enforce_llm_config,
+    )
+
+    raw = (provider_name or "").strip().lower()
+    alias_map = {
+        "openai": "openai",
+        "gpt": "openai",
+        "gemini": "gemini",
+        "google": "gemini",
+        "claude": "anthropic",
+        "anthropic": "anthropic",
+        "openrouter": "openrouter",
+        "openrouter (free)": "openrouter",
+        "groq": "groq",
+        "deepseek": "deepseek",
+        "mistral": "mistral",
+        "grok": "xai",
+        "xai": "xai",
+        "together": "together",
+        "perplexity": "perplexity",
+    }
+    if raw in alias_map:
+        resolved_provider = alias_map[raw]
+    elif raw in DEFAULT_MODELS:
+        resolved_provider = raw
+    else:
+        resolved_provider = detect_provider_from_key(api_key)
+
+    cleaned_model = (model_name or "").strip() or None
+    enforced = enforce_llm_config(
+        {
+            "provider": resolved_provider,
+            "model": cleaned_model,
+            "api_key": api_key,
+        }
+    ) or {}
+    return enforced.get("provider") or resolved_provider, enforced.get("model") or cleaned_model
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```json"):
+        cleaned = cleaned[7:]
+    elif cleaned.startswith("```"):
+        cleaned = cleaned[3:]
+    if cleaned.endswith("```"):
+        cleaned = cleaned[:-3]
+    return cleaned.strip()
+
+
+def extract_latest_company_bg(
+    user_id: str,
+    resume_json: dict,
+    api_key: str,
+    provider: str = "openai",
+    model: Optional[str] = None,
+):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from fapi.ai_prep.clients.llm_client import call_llm
     from fapi.db.database import engine
     from fapi.db.models import AiPrepToolProjectContextORM
     from sqlalchemy.orm import Session
-    from sqlalchemy import text
 
     prompt = f"""
     Extract the candidate's latest project details from the following resume JSON to populate an 18-field project explanation form.
@@ -134,24 +200,27 @@ def extract_latest_company_bg(user_id: str, resume_json: dict, api_key: str, pro
     """
 
     try:
-        from fapi.utils.llm_service import call_llm_with_context
-        res_str = call_llm_with_context(
-            api_key=api_key,
-            provider=provider,
-            prompt=prompt,
-            system_prompt="You are an expert resume parser.",
-            response_format="json_object",
-        )
+        resolved_provider, resolved_model = _resolve_llm_provider_and_model(provider, model, api_key)
 
-        res_str = res_str.strip()
-        if res_str.startswith("```json"):
-            res_str = res_str[7:]
-        if res_str.startswith("```"):
-            res_str = res_str[3:]
-        if res_str.endswith("```"):
-            res_str = res_str[:-3]
+        async def _invoke():
+            return await call_llm(
+                api_key=api_key,
+                provider=resolved_provider,
+                model=resolved_model,
+                system_prompt="You are an expert resume parser.",
+                user_prompt=prompt,
+                response_format="json_object",
+            )
 
-        data = json.loads(res_str)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            res_str = asyncio.run(_invoke())
+        else:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                res_str = executor.submit(asyncio.run, _invoke()).result()
+
+        data = json.loads(_strip_json_fences(res_str))
         company_name     = data.get("company_name", "")
         domain           = data.get("domain", "")
         background       = data.get("background", "")
@@ -198,11 +267,16 @@ def extract_latest_company_bg(user_id: str, resume_json: dict, api_key: str, pro
     except Exception as e:
         logger.error(f"Background extraction failed: {str(e)}")
 
-def process_resume_parsing(content: bytes, filename: str, candidate_id: int, marketing_id: int, db) -> dict:
+async def process_resume_parsing(content: bytes, filename: str, candidate_id: int, marketing_id: int, db) -> dict:
     import tempfile
     from fapi.utils.encryption_utils import decrypt_api_key
-    from fapi.utils.llm_service import generate_text
-    import asyncio
+    from fapi.ai_prep.clients.llm_client import (
+        LLMAuthenticationError,
+        LLMClientError,
+        LLMRateLimitError,
+        LLMTimeoutError,
+        call_llm,
+    )
     from fapi.db.models import CandidateLlmApiKeyORM
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(filename)[1]) as tmp:
@@ -212,7 +286,7 @@ def process_resume_parsing(content: bytes, filename: str, candidate_id: int, mar
     try:
         extracted_text = parse_resume(tmp_path)
     except Exception as e:
-        raise ValueError(f"Failed to extract text from binary resume: {str(e)}")
+        raise HTTPException(status_code=400, detail=f"Failed to extract text from binary resume: {str(e)}")
     finally:
         try:
             os.remove(tmp_path)
@@ -220,45 +294,63 @@ def process_resume_parsing(content: bytes, filename: str, candidate_id: int, mar
             pass
 
     if not extracted_text.strip():
-        raise ValueError("The uploaded file contains no readable text content.")
+        raise HTTPException(status_code=400, detail="The uploaded file contains no readable text content.")
 
-    keys = db.query(CandidateLlmApiKeyORM).filter(CandidateLlmApiKeyORM.candidate_id == candidate_id).order_by(CandidateLlmApiKeyORM.is_default.desc(), CandidateLlmApiKeyORM.updated_at.desc(), CandidateLlmApiKeyORM.id.desc()).all()
-    
+    keys = (
+        db.query(CandidateLlmApiKeyORM)
+        .filter(CandidateLlmApiKeyORM.candidate_id == candidate_id)
+        .order_by(
+            CandidateLlmApiKeyORM.is_default.desc(),
+            CandidateLlmApiKeyORM.updated_at.desc(),
+            CandidateLlmApiKeyORM.id.desc(),
+        )
+        .all()
+    )
+
     if not keys:
-        raise ValueError("No active LLM API key configured. Please set up your LLM key in 'My LLM Setup' first.")
+        raise HTTPException(
+            status_code=400,
+            detail="No active LLM API key configured. Please set up your LLM key in 'My LLM Setup' first.",
+        )
+
+    status_priority = {"active": 0, "inactive": 1}
+    keys = sorted(
+        keys,
+        key=lambda k: status_priority.get((getattr(k, "status", None) or "inactive").lower(), 2),
+    )
 
     system_prompt = RESUME_PARSER_SYSTEM_PROMPT
     used_provider = None
+    used_model = None
     used_api_key = None
     use_fallback = True
 
     last_error = None
+    last_exc: Optional[Exception] = None
     for idx, key_obj in enumerate(keys):
         decrypted_key = decrypt_api_key(key_obj.api_key)
-        if decrypted_key == "DECRYPTION_FAILED":
+        if not decrypted_key or decrypted_key == "DECRYPTION_FAILED":
             continue
-            
-        provider = (key_obj.provider_name or "").lower()
-        if "openai" in provider:
-            provider = "openai"
-        elif "gemini" in provider or "google" in provider:
-            provider = "gemini"
-        elif "claude" in provider or "anthropic" in provider:
-            provider = "claude"
-        else:
-            provider = "openai"
+
+        provider, model = _resolve_llm_provider_and_model(
+            key_obj.provider_name,
+            getattr(key_obj, "model_name", None),
+            decrypted_key,
+        )
 
         try:
-            logger.info(f"Attempting parse with key {idx+1}/{len(keys)} (Provider: {provider})...")
-            parsed_json_str = generate_text(
-                prompt=extracted_text,
+            logger.info(f"Attempting parse with key {idx+1}/{len(keys)} (Provider: {provider}, Model: {model})...")
+            parsed_json_str = await call_llm(
                 api_key=decrypted_key,
                 provider=provider,
+                model=model,
                 system_prompt=system_prompt,
-                response_format="json_object"
+                user_prompt=extracted_text,
+                response_format="json_object",
             )
             used_api_key = decrypted_key
             used_provider = provider
+            used_model = model
             use_fallback = False
             logger.info(f"Successfully parsed resume using candidate key {idx+1}!")
             break
@@ -266,32 +358,45 @@ def process_resume_parsing(content: bytes, filename: str, candidate_id: int, mar
             import traceback
             traceback.print_exc()
             last_error = str(e)
+            last_exc = e
             logger.warning(f"Candidate key {idx+1} failed: {e}")
             continue
 
     if use_fallback:
-        raise ValueError(f"All candidate LLM API keys failed. Last error: {last_error}")
+        if last_error is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Configured LLM API keys could not be decrypted. Please re-save your API key.",
+            )
+        detail = f"All candidate LLM API keys failed. Last error: {last_error}"
+        if isinstance(last_exc, LLMAuthenticationError):
+            raise HTTPException(status_code=400, detail=detail)
+        if isinstance(last_exc, LLMRateLimitError):
+            raise HTTPException(status_code=429, detail=detail)
+        if isinstance(last_exc, LLMTimeoutError):
+            raise HTTPException(status_code=504, detail=detail)
+        if isinstance(last_exc, LLMClientError):
+            raise HTTPException(status_code=502, detail=detail)
+        raise HTTPException(status_code=400, detail=detail)
     else:
-        parsed_json_str = parsed_json_str.strip()
-        if parsed_json_str.startswith("```json"):
-            parsed_json_str = parsed_json_str[7:]
-        if parsed_json_str.startswith("```"):
-            parsed_json_str = parsed_json_str[3:]
-        if parsed_json_str.endswith("```"):
-            parsed_json_str = parsed_json_str[:-3]
-
         try:
-            parsed_json = json.loads(parsed_json_str)
+            parsed_json = json.loads(_strip_json_fences(parsed_json_str))
         except Exception as e:
-            raise ValueError(f"LLM returned invalid JSON: {str(e)}")
+            raise HTTPException(status_code=502, detail=f"LLM returned invalid JSON: {str(e)}")
 
     parsed_json["_meta_filename"] = filename
-    
+
     # Fire off bg task for context extraction if a valid key was used
     if not use_fallback and used_api_key:
         def run_bg():
-            extract_latest_company_bg(str(marketing_id), parsed_json, used_api_key, used_provider)
-            
+            extract_latest_company_bg(
+                str(marketing_id),
+                parsed_json,
+                used_api_key,
+                used_provider,
+                used_model,
+            )
+
         try:
             import threading
             t = threading.Thread(target=run_bg)
@@ -869,13 +974,19 @@ async def upload_resume_file_logic(file, resume_json, user_email: str, db):
         if file:
             content = await file.read()
             if file.filename.endswith(".json") or file.content_type == "application/json":
-                updated_resume = json.loads(content.decode("utf-8"))
+                try:
+                    updated_resume = json.loads(content.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                    raise HTTPException(status_code=400, detail=f"Invalid JSON file: {str(e)}")
                 updated_resume = _save_candidate_resume_json(db, candidate_id, updated_resume)
             else:
-                updated_resume = process_resume_parsing(content, file.filename, candidate_id, candidate_id, db)
+                updated_resume = await process_resume_parsing(content, file.filename, candidate_id, candidate_id, db)
                 updated_resume = _save_candidate_resume_json(db, candidate_id, updated_resume)
         elif resume_json:
-            updated_resume = json.loads(resume_json)
+            try:
+                updated_resume = json.loads(resume_json)
+            except json.JSONDecodeError as e:
+                raise HTTPException(status_code=400, detail=f"Invalid resume_json format: {str(e)}")
             updated_resume = _save_candidate_resume_json(db, candidate_id, updated_resume)
         else:
             raise HTTPException(status_code=400, detail="No file or resume_json provided")

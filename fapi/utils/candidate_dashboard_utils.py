@@ -1457,7 +1457,7 @@ async def upload_candidate_resume(db: Session, candidate_id: int, file: UploadFi
         session_id = str(marketing_record.id)
         try:
             from fapi.utils.aiprep_setup_utils import process_resume_parsing
-            parsed_json = process_resume_parsing(
+            parsed_json = await process_resume_parsing(
                 content=content, 
                 filename=filename, 
                 candidate_id=candidate_id, 

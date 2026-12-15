@@ -145,12 +145,68 @@ DEFAULT_MODELS: Dict[str, str] = {
     "anthropic": "claude-3-5-sonnet-latest",
     "groq": "llama-3.3-70b-versatile",
     "deepseek": "deepseek-chat",
-    "openrouter": "openai/gpt-4o",
+    "openrouter": "nvidia/nemotron-3.5-super-vl:free",
     "mistral": "mistral-large-latest",
     "xai": "grok-2",
     "together": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
     "perplexity": "sonar-pro",
 }
+
+OPENROUTER_FREE_STT_MODEL = "fish-audio/transcribe-2-pro:free"
+OPENROUTER_FREE_EVAL_MODEL = "nvidia/nemotron-3.5-super-vl:free"
+
+
+def is_openrouter_free_config(
+    *,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> bool:
+    """Returns True when the candidate config targets OpenRouter Free mode."""
+    prov = (provider or "").strip().lower()
+    mod = (model or "").strip().lower()
+    key = (api_key or "").strip()
+
+    is_openrouter_provider = prov in ("openrouter", "openrouter (free)")
+    is_openrouter_key = key.startswith("sk-or-")
+    if not is_openrouter_provider and not (is_openrouter_key and not prov):
+        if not is_openrouter_key:
+            return False
+
+    if not mod:
+        return True
+    return (
+        mod.endswith(":free")
+        or mod.startswith("fish-audio/")
+        or mod.startswith("nvidia/nemotron")
+    )
+
+
+def enforce_llm_config(llm_config: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Enforces nvidia/nemotron-3.5-super-vl:free for OpenRouter Free mode; leaves Paid configs unchanged."""
+    if not llm_config or not isinstance(llm_config, dict):
+        return llm_config
+    if is_openrouter_free_config(
+        provider=llm_config.get("provider"),
+        model=llm_config.get("model"),
+        api_key=llm_config.get("api_key"),
+    ):
+        enforced = dict(llm_config)
+        enforced["provider"] = "openrouter"
+        enforced["model"] = OPENROUTER_FREE_EVAL_MODEL
+        return enforced
+    return llm_config
+
+
+def _apply_openrouter_payload_options(
+    payload: Dict[str, Any],
+    *,
+    provider: str,
+    model: str,
+) -> None:
+    """Disable hidden reasoning tokens for OpenRouter free eval models so output budget stays available for JSON."""
+    if provider == "openrouter" and (model or "").strip().lower() == OPENROUTER_FREE_EVAL_MODEL:
+        payload["reasoning"] = {"enabled": False}
 
 # Endpoints for OpenAI-compatible chat completion APIs
 OPENAI_COMPATIBLE_ENDPOINTS: Dict[str, str] = {
@@ -347,6 +403,7 @@ async def _call_openai_compatible(
     # Only attach response_format for providers that support the json_object type flag
     if response_format == "json_object" and provider not in ("perplexity",):
         payload["response_format"] = {"type": "json_object"}
+    _apply_openrouter_payload_options(payload, provider=provider, model=model)
 
     headers: Dict[str, str] = {
         "Authorization": f"Bearer {api_key}",
@@ -358,12 +415,20 @@ async def _call_openai_compatible(
         headers["HTTP-Referer"] = "https://wbl.com"
         headers["X-Title"] = "AIPrep Evaluation Engine"
 
+    retry_kwargs: Dict[str, Any] = {}
+    if provider == "openrouter" and is_openrouter_free_config(
+        provider=provider, model=model, api_key=api_key
+    ):
+        retry_kwargs["max_retries"] = 4
+        retry_kwargs["retry_delays"] = [3.0, 8.0, 15.0]
+
     response_json, _ = await _execute_http_post(
         url=endpoint,
         headers=headers,
         payload=payload,
         timeout_seconds=timeout_seconds,
         provider=provider,
+        **retry_kwargs,
     )
 
     try:
@@ -555,6 +620,9 @@ async def test_llm_connection(
 
     selected_model = model or DEFAULT_MODELS.get(resolved_provider, "")
 
+    import time
+    t0 = time.monotonic()
+
     test_system = "You are a test assistant. Return ONLY a valid JSON object: {\"status\": \"ok\", \"connection\": \"verified\"}"
     test_user = "Ping test"
 
@@ -568,7 +636,7 @@ async def test_llm_connection(
         payload = {
             "contents": [{"role": "user", "parts": [{"text": test_user}]}],
             "systemInstruction": {"parts": [{"text": test_system}]},
-            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 100, "responseMimeType": "application/json"},
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 206, "responseMimeType": "application/json"},
         }
         response_json, headers_dict = await _execute_http_post(
             url=url, headers={"Content-Type": "application/json"}, payload=payload, timeout_seconds=timeout_seconds, provider="gemini"
@@ -606,6 +674,7 @@ async def test_llm_connection(
         }
         if resolved_provider not in ("perplexity",):
             payload["response_format"] = {"type": "json_object"}
+        _apply_openrouter_payload_options(payload, provider=resolved_provider, model=selected_model)
 
         hdrs = {"Authorization": f"Bearer {clean_key}", "Content-Type": "application/json"}
         if resolved_provider == "openrouter":
@@ -617,10 +686,32 @@ async def test_llm_connection(
         )
         choices = response_json.get("choices", [])
         if choices:
-            response_text = choices[0].get("message", {}).get("content", "")
+            msg_obj = choices[0].get("message", {}) or {}
+            response_text = msg_obj.get("content") or msg_obj.get("reasoning") or ""
 
     else:
         raise LLMClientError(f"Unsupported provider '{resolved_provider}'", provider=resolved_provider)
+
+    latency_ms = int((time.monotonic() - t0) * 1000)
+
+    # Verify non-empty response and whether valid JSON was returned
+    clean_text = (response_text or "").strip()
+    if not clean_text:
+        raise LLMResponseFormatError(
+            f"{resolved_provider} ({selected_model}) returned an empty response",
+            provider=resolved_provider,
+        )
+
+    json_verified = False
+    try:
+        # Strip optional markdown code fences before parsing
+        candidate_json = clean_text
+        if candidate_json.startswith("```"):
+            candidate_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", candidate_json, flags=re.IGNORECASE | re.DOTALL).strip()
+        parsed = json.loads(candidate_json)
+        json_verified = isinstance(parsed, dict)
+    except Exception:
+        json_verified = False
 
     # 1. Extract Token Usage from Body
     tokens_used = _extract_token_usage(response_json)
@@ -635,7 +726,9 @@ async def test_llm_connection(
         "success": True,
         "provider": resolved_provider,
         "model": selected_model,
-        "response_text": response_text.strip(),
+        "latency_ms": latency_ms,
+        "json_verified": json_verified,
+        "response_text": clean_text,
         "tokens_used_this_call": tokens_used,
         "tokens_remaining": rate_limits["tokens_remaining"],
         "tokens_limit": rate_limits["tokens_limit"],
@@ -733,7 +826,7 @@ async def _execute_http_post(
     timeout_seconds: float,
     provider: str,
     max_retries: int = 3,
-    retry_delays: Optional[List[float]] = None,
+    retry_delays: Optional[list[float]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """
     Executes an HTTP POST request asynchronously without blocking the event loop.

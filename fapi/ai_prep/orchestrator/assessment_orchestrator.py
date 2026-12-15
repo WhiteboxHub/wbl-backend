@@ -254,10 +254,14 @@ async def run_full_evaluation(
     )
 
     # Step 2: Validate LLM config is available
+    from fapi.ai_prep.clients.llm_client import detect_provider_from_key, enforce_llm_config
+
     llm_config = ctx.get("llm_config")
     if openai_api_key and (not llm_config or not llm_config.get("api_key")):
-        llm_config = {"is_configured": True, "api_key": openai_api_key, "provider": "openai"}
-        ctx["llm_config"] = llm_config
+        detected_prov = detect_provider_from_key(openai_api_key)
+        llm_config = {"is_configured": True, "api_key": openai_api_key, "provider": detected_prov}
+    llm_config = enforce_llm_config(llm_config)
+    ctx["llm_config"] = llm_config
 
     if (
         not llm_config
