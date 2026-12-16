@@ -27,6 +27,8 @@ from fapi.db.schemas import (
     CoderpadSaveLlmKeyRequest,
     CoderpadUpdateLlmKeyRequest,
     CandidateLlmKeyListItemOut,
+    CoderpadActiveLlmModeOut,
+    CoderpadLlmKeyTestOut,
     CoderpadLlmKeyValidateBatchIn,
     CoderpadLlmKeyValidateBatchOut,
     CoderpadLlmKeyValidateResultOut,
@@ -47,6 +49,8 @@ from fapi.utils.coderpad_openai_key import (
     create_candidate_llm_key_to_db,
     update_candidate_llm_key_to_db,
     list_candidate_llm_keys_for_user,
+    get_active_llm_mode_for_user,
+    test_llm_key_for_user,
     reveal_candidate_llm_key_by_id,
     delete_candidate_llm_key_for_user,
     update_candidate_llm_key_voice_enabled,
@@ -196,6 +200,47 @@ def list_my_llm_keys(
             detail=str(e),
         )
     return [CandidateLlmKeyListItemOut(**r) for r in rows]
+
+
+@router.get("/me/llm-keys/active-mode", response_model=CoderpadActiveLlmModeOut)
+def get_my_active_llm_mode(
+    current_user: AuthUserORM = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return the active (default) LLM key provider, model, and free/paid mode."""
+    try:
+        info = get_active_llm_mode_for_user(db, current_user)
+    except LookupError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except Exception as e:
+        logger.exception("get_my_active_llm_mode failed")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(e),
+        )
+    return CoderpadActiveLlmModeOut(**info)
+
+
+@router.post("/me/llm-keys/{key_id}/test", response_model=CoderpadLlmKeyTestOut)
+async def test_my_llm_key(
+    key_id: int,
+    current_user: AuthUserORM = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Run a live prompt test against the stored LLM key's configured model(s)."""
+    try:
+        res = await test_llm_key_for_user(db, current_user, key_id)
+    except LookupError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        logger.exception("test_my_llm_key failed")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(e),
+        )
+    return CoderpadLlmKeyTestOut(**res)
 
 
 @router.get("/me/llm-keys/{key_id}/reveal", response_model=CoderpadMyOpenaiKeyRevealOut)

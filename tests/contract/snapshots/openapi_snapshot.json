@@ -19947,6 +19947,83 @@
         }
       }
     },
+    "/api/coderpad/me/llm-keys/active-mode": {
+      "get": {
+        "tags": [
+          "CoderPad",
+          "CoderPad"
+        ],
+        "summary": "Get My Active Llm Mode",
+        "description": "Return the active (default) LLM key provider, model, and free/paid mode.",
+        "operationId": "get_my_active_llm_mode_api_coderpad_me_llm_keys_active_mode_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoderpadActiveLlmModeOut"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/coderpad/me/llm-keys/{key_id}/test": {
+      "post": {
+        "tags": [
+          "CoderPad",
+          "CoderPad"
+        ],
+        "summary": "Test My Llm Key",
+        "description": "Run a live prompt test against the stored LLM key's configured model(s).",
+        "operationId": "test_my_llm_key_api_coderpad_me_llm_keys__key_id__test_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "key_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Key Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoderpadLlmKeyTestOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/coderpad/me/llm-keys/{key_id}/reveal": {
       "get": {
         "tags": [
@@ -35114,6 +35191,16 @@
             ],
             "title": "Model Name"
           },
+          "mode": {
+            "type": "string",
+            "title": "Mode",
+            "default": "paid"
+          },
+          "cost": {
+            "type": "string",
+            "title": "Cost",
+            "default": "paid"
+          },
           "entry_date": {
             "anyOf": [
               {
@@ -38693,6 +38780,79 @@
         "type": "object",
         "title": "CodeSnippetUpdate"
       },
+      "CoderpadActiveLlmModeOut": {
+        "properties": {
+          "configured": {
+            "type": "boolean",
+            "title": "Configured"
+          },
+          "key_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Id"
+          },
+          "provider_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Name"
+          },
+          "model_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Name"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "cost": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          }
+        },
+        "type": "object",
+        "required": [
+          "configured",
+          "label"
+        ],
+        "title": "CoderpadActiveLlmModeOut"
+      },
       "CoderpadAssignableCandidateOut": {
         "properties": {
           "id": {
@@ -38816,6 +38976,94 @@
           "is_default"
         ],
         "title": "CoderpadLlmKeyIsDefaultIn"
+      },
+      "CoderpadLlmKeyTestModelResultOut": {
+        "properties": {
+          "model": {
+            "type": "string",
+            "title": "Model"
+          },
+          "success": {
+            "type": "boolean",
+            "title": "Success"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "model",
+          "success"
+        ],
+        "title": "CoderpadLlmKeyTestModelResultOut"
+      },
+      "CoderpadLlmKeyTestOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "provider_name": {
+            "type": "string",
+            "title": "Provider Name"
+          },
+          "overall_success": {
+            "type": "boolean",
+            "title": "Overall Success"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "account_credits": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Credits"
+          },
+          "requests_remaining": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requests Remaining"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/CoderpadLlmKeyTestModelResultOut"
+            },
+            "type": "array",
+            "title": "Results"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "provider_name",
+          "overall_success",
+          "message",
+          "results"
+        ],
+        "title": "CoderpadLlmKeyTestOut"
       },
       "CoderpadLlmKeyValidateBatchIn": {
         "properties": {

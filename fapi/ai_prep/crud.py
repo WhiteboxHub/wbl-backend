@@ -784,18 +784,29 @@ def check_candidate_llm_key(db: Session, candidate_id: int) -> Dict[str, Any]:
             "available_models": [],
         }
 
+    from fapi.ai_prep.clients.llm_client import OPENROUTER_FREE_EVAL_MODEL, is_openrouter_free_config
+
+    prov = key_row.provider_name or "openai"
+    mod = key_row.model_name
+    if is_openrouter_free_config(provider=prov, model=mod):
+        mod = OPENROUTER_FREE_EVAL_MODEL
+    else:
+        mod = mod or "gpt-4o"
+
     return {
         "status": "valid",
         "is_configured": True,
-        "provider": key_row.provider_name or "openai",
-        "model": key_row.model_name or "gpt-4o",
+        "provider": prov,
+        "model": mod,
         "voice_enabled": bool(key_row.voice_enabled),
         "message": "Active LLM API Key is configured and valid in 'My LLM Setup'.",
-        "available_models": [key_row.model_name or "gpt-4o"],
+        "available_models": [mod],
     }
 
 
 def get_candidate_llm_config(db: Session, candidate_id: int) -> Dict[str, Any]:
+    from fapi.ai_prep.clients.llm_client import enforce_llm_config
+
     cfg = check_candidate_llm_key(db, candidate_id)
     if cfg.get("is_configured"):
         key_row = (
@@ -806,7 +817,7 @@ def get_candidate_llm_config(db: Session, candidate_id: int) -> Dict[str, Any]:
         )
         if key_row and key_row.api_key:
             cfg["api_key"] = _plaintext_api_key(str(key_row.api_key))
-    return cfg
+    return enforce_llm_config(cfg) or cfg
 
 
 def check_candidate_resume(db: Session, candidate_id: int) -> Dict[str, Any]:
