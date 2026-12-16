@@ -20,7 +20,7 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from fapi.ai_prep import crud
-from fapi.ai_prep.clients.llm_client import call_llm
+from fapi.ai_prep.clients.llm_client import call_llm, is_openrouter_free_config
 from fapi.ai_prep.core.assessment_engine.engine import AssessmentEngine
 from fapi.ai_prep.core.llm_evaluation import EvalEngine
 from fapi.ai_prep.core.scores_engine import ScoresEngine
@@ -260,11 +260,15 @@ async def run_evaluation(
         audio_telemetry, video_telemetry, is_video_mode, can_eval_audio, questions=questions , job_description=job_description,
     )
 
+    is_free_openrouter = is_openrouter_free_config(provider=provider, model=model, api_key=api_key)
+
     eval_max_tokens = 8192
     eval_timeout_seconds = 240.0
     if assessment_type == "TECHNICAL" and questions and len(questions) > 5:
         eval_max_tokens = 16384
         eval_timeout_seconds = 300.0  # 5 minutes for large multi-question technical evaluation
+    if is_free_openrouter:
+        eval_max_tokens = max(eval_max_tokens, 16384)
 
     call_labels: List[str] = ["transcript_eval"]
     coroutines = [
@@ -311,9 +315,24 @@ async def run_evaluation(
             )
         )
 
-    logger.info("[LLMOrchestrator] Dispatching %d concurrent LLM call(s): %s", len(coroutines), call_labels)
-    raw_results = await asyncio.gather(*coroutines, return_exceptions=True)
-    results_map: Dict[str, Any] = dict(zip(call_labels, raw_results))
+    if is_free_openrouter:
+        logger.info(
+            "[LLMOrchestrator] Dispatching %d sequential LLM call(s) for OpenRouter Free mode: %s",
+            len(coroutines),
+            call_labels,
+        )
+        results_map: Dict[str, Any] = {}
+        for idx, (label, coro) in enumerate(zip(call_labels, coroutines)):
+            if idx > 0:
+                await asyncio.sleep(0.5)
+            try:
+                results_map[label] = await coro
+            except Exception as exc:
+                results_map[label] = exc
+    else:
+        logger.info("[LLMOrchestrator] Dispatching %d concurrent LLM call(s): %s", len(coroutines), call_labels)
+        raw_results = await asyncio.gather(*coroutines, return_exceptions=True)
+        results_map = dict(zip(call_labels, raw_results))
 
     logger.info("[LLMOrchestrator] Validating LLM responses for candidate=%d...", candidate_id)
     return _assemble_evaluation_results(

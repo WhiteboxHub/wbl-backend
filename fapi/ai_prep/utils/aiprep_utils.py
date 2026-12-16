@@ -1973,7 +1973,7 @@ async def _process_multi_question_audio_batch(
             ans_txt = "[Audio processing failed for this question]"
         else:
             ans_txt = q.get("transcript") or "[No response or skipped by candidate]"
-        qa_blocks.append(f"[Question {idx}: {q_txt}]\nCandidate Answer: {ans_txt}")
+        qa_blocks.append(f"[Question {idx}: {q_txt}]\nYour Answer: {ans_txt}")
 
     combined_text = "\n\n".join(qa_blocks)
     total_words = sum(q.get("word_count", 0) for q in all_questions if isinstance(q, dict))
@@ -2194,12 +2194,14 @@ async def candidate_submit_assessment_logic(
         if existing_data and existing_data.video_telemetry:
             total_chunks = existing_data.video_telemetry.get("total_expected_chunks")
 
-    # Resolve candidate OpenAI API key
+    # Resolve candidate LLM API key and provider
     candidate_key: Optional[str] = None
+    candidate_provider: Optional[str] = None
     try:
         candidate_llm_cfg = crud.get_candidate_llm_config(db, resolved_cand_id)
         if candidate_llm_cfg and candidate_llm_cfg.get("is_configured"):
             candidate_key = candidate_llm_cfg.get("api_key")
+            candidate_provider = candidate_llm_cfg.get("provider")
     except Exception as key_err:
         logger.warning("Could not retrieve candidate LLM config: %s", key_err)
 
@@ -2210,8 +2212,17 @@ async def candidate_submit_assessment_logic(
 
     audio_kwargs: Dict[str, Any] = {}
     if candidate_key:
-        audio_kwargs["provider_name"] = "openai"
-        audio_kwargs["openai_api_key"] = candidate_key
+        from fapi.ai_prep.clients.llm_client import OPENROUTER_FREE_STT_MODEL
+
+        norm_prov = (candidate_provider or "").strip().lower()
+        is_openrouter_key = norm_prov in ("openrouter", "openrouter (free)") or str(candidate_key).strip().startswith("sk-or-")
+        if is_openrouter_key:
+            audio_kwargs["provider_name"] = "openrouter"
+            audio_kwargs["openrouter_api_key"] = candidate_key
+            audio_kwargs["model_size"] = OPENROUTER_FREE_STT_MODEL
+        else:
+            audio_kwargs["provider_name"] = "openai"
+            audio_kwargs["openai_api_key"] = candidate_key
     elif os.getenv("AI_PREP_AUDIO_PROVIDER"):
         audio_kwargs["provider_name"] = os.getenv("AI_PREP_AUDIO_PROVIDER")
 
@@ -3088,7 +3099,9 @@ async def _run_evaluation_background(assessment_id: int, candidate_id: int) -> N
             raw_questions = (data_rec.questions if data_rec else []) or []
             resume_json = crud.get_candidate_resume_json(db, candidate_id)
 
-            llm_config = crud.get_candidate_llm_config(db, candidate_id)
+            from fapi.ai_prep.clients.llm_client import enforce_llm_config
+
+            llm_config = enforce_llm_config(crud.get_candidate_llm_config(db, candidate_id))
             if not llm_config or not isinstance(llm_config, dict) or not llm_config.get("is_configured"):
                 logger.error(
                     "[LLMOrchestrator Worker] Candidate %d has no valid LLM API key configured.",

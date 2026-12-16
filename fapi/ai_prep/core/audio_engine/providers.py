@@ -5,11 +5,17 @@ Supports configurable transcription providers:
 - whisper (Faster-Whisper local backend - default)
 - socket (Socket/WebSocket streaming STT adapter)
 - browser (Browser Web Speech API / frontend STT adapter)
+- openai (OpenAI Whisper-1 cloud API)
+- openrouter (OpenRouter fish-audio/transcribe-2-pro:free cloud API)
 """
+import base64
 import os
 import logging
 from abc import ABC, abstractmethod
 from typing import Dict, Any, List, Optional, ClassVar
+
+import httpx
+
 from .stt import transcribe_audio
 
 logger = logging.getLogger("wbl.ai_prep.audio_engine.providers")
@@ -245,6 +251,168 @@ class OpenAIWhisperProvider(BaseTranscriptionProvider):
             raise TranscriptionProviderError(f"OpenAI Whisper transcription failed: {str(exc)}") from exc
 
 
+class OpenRouterTranscriptionProvider(BaseTranscriptionProvider):
+    """
+    Transcription provider using OpenRouter's hosted STT API with
+    ``fish-audio/transcribe-2-pro:free`` and the candidate's OpenRouter API key.
+    Strictly calls OpenRouter's cloud HTTPS endpoint (no local model downloads).
+    """
+
+    provider_name: ClassVar[str] = "openrouter"
+    DEFAULT_MODEL: ClassVar[str] = "fish-audio/transcribe-2-pro:free"
+    SUPPORTED_FORMATS: ClassVar[frozenset] = frozenset(
+        {"wav", "mp3", "flac", "m4a", "ogg", "webm", "aac"}
+    )
+
+    def __init__(self, default_api_key: Optional[str] = None):
+        self.default_api_key = default_api_key
+
+    @staticmethod
+    def _extract_word_timestamps(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Extract normalized word-level timestamps when returned by OpenRouter."""
+        word_timestamps: List[Dict[str, Any]] = []
+        raw_words = data.get("words")
+        if not raw_words and isinstance(data.get("segments"), list):
+            collected: List[Any] = []
+            for seg in data["segments"]:
+                if isinstance(seg, dict) and isinstance(seg.get("words"), list):
+                    collected.extend(seg["words"])
+            raw_words = collected
+
+        if raw_words and isinstance(raw_words, list):
+            for w in raw_words:
+                if not isinstance(w, dict):
+                    continue
+                word_str = str(w.get("word") or w.get("text") or "").strip()
+                if not word_str:
+                    continue
+                start_val = float(w.get("start", 0.0) or 0.0)
+                end_val = float(w.get("end", start_val) or start_val)
+                word_timestamps.append(
+                    {
+                        "word": word_str,
+                        "start": round(start_val, 2),
+                        "end": round(max(start_val, end_val), 2),
+                    }
+                )
+        return word_timestamps
+
+    def transcribe(
+        self,
+        audio_path: Optional[str] = None,
+        model_size: str = "fish-audio/transcribe-2-pro:free",
+        precomputed_transcript_text: Optional[str] = None,
+        precomputed_word_timestamps: Optional[List[Dict[str, Any]]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        if precomputed_transcript_text is not None and precomputed_word_timestamps is not None:
+            logger.info("[OpenRouterSTTProvider] Reusing precomputed transcript & timestamps")
+            return {
+                "transcript_text": precomputed_transcript_text,
+                "word_timestamps": precomputed_word_timestamps,
+                "duration": kwargs.get("duration", 0.0),
+            }
+
+        if not audio_path or not os.path.exists(audio_path):
+            raise FileNotFoundError(
+                f"OpenRouterTranscriptionProvider requires a valid audio_path. Given: {audio_path}"
+            )
+
+        api_key = (
+            kwargs.get("openrouter_api_key")
+            or kwargs.get("api_key")
+            or kwargs.get("openai_api_key")
+            or self.default_api_key
+            or os.getenv("OPENROUTER_API_KEY")
+        )
+        api_key = (api_key or "").strip()
+        if not api_key:
+            raise TranscriptionProviderError(
+                "OpenRouter API key is required for OpenRouter Free transcription. "
+                "Please configure candidate's OpenRouter API key."
+            )
+
+        ext = os.path.splitext(audio_path)[1].lstrip(".").lower()
+        audio_format = ext if ext in self.SUPPORTED_FORMATS else "wav"
+
+        base_url = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
+        endpoint = f"{base_url}/audio/transcriptions"
+        model_id = self.DEFAULT_MODEL
+
+        try:
+            with open(audio_path, "rb") as f:
+                audio_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+            logger.info(
+                "[OpenRouterSTTProvider] Calling OpenRouter '%s' for '%s' (format=%s)",
+                model_id,
+                audio_path,
+                audio_format,
+            )
+            payload = {
+                "model": model_id,
+                "input_audio": {
+                    "data": audio_b64,
+                    "format": audio_format,
+                },
+            }
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "https://wbl.com"),
+                "X-OpenRouter-Title": "AIPrep Audio Engine",
+                "X-Title": "AIPrep Audio Engine",
+            }
+            with httpx.Client(timeout=120.0) as client:
+                resp = client.post(endpoint, headers=headers, json=payload)
+
+            if resp.status_code != 200:
+                detail = resp.text[:500]
+                try:
+                    detail = resp.json().get("error", {}).get("message") or detail
+                except Exception:
+                    pass
+                raise TranscriptionProviderError(
+                    f"OpenRouter transcription HTTP {resp.status_code}: {detail}"
+                )
+
+            data = resp.json() if resp.content else {}
+            if not isinstance(data, dict):
+                data = {}
+
+            full_text = (data.get("text") or data.get("transcript") or "").strip()
+            if not full_text and isinstance(data.get("choices"), list) and data["choices"]:
+                msg = data["choices"][0].get("message") or {}
+                full_text = str(msg.get("content") or "").strip()
+
+            usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            duration = float(data.get("duration") or usage.get("seconds") or 0.0)
+            word_timestamps = self._extract_word_timestamps(data)
+
+            logger.info(
+                "[OpenRouterSTTProvider] Successfully transcribed %d words (duration: %.1fs, timestamps: %d) via %s",
+                len(full_text.split()),
+                duration,
+                len(word_timestamps),
+                model_id,
+            )
+            return {
+                "transcript_text": full_text,
+                "word_timestamps": word_timestamps,
+                "duration": duration,
+            }
+        except TranscriptionProviderError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "[OpenRouterSTTProvider] OpenRouter transcription failed for %s: %s",
+                audio_path,
+                exc,
+                exc_info=True,
+            )
+            raise TranscriptionProviderError(f"OpenRouter transcription failed: {str(exc)}") from exc
+
+
 # Registry of supported providers
 PROVIDER_REGISTRY = {
     "whisper": WhisperTranscriptionProvider,
@@ -252,6 +420,8 @@ PROVIDER_REGISTRY = {
     "browser": BrowserTranscriptionProvider,
     "openai": OpenAIWhisperProvider,
     "openai_whisper": OpenAIWhisperProvider,
+    "openrouter": OpenRouterTranscriptionProvider,
+    "fish_audio": OpenRouterTranscriptionProvider,
 }
 
 _PROVIDER_CACHE: Dict[str, BaseTranscriptionProvider] = {}
