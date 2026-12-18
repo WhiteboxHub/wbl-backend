@@ -150,6 +150,7 @@ def create_my_llm_key(
             body.api_key,
             body.model_name,
             body.voice_enabled,
+            host_url=body.host_url,
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -175,6 +176,7 @@ def update_my_llm_key(
             body.api_key,
             body.model_name,
             body.voice_enabled,
+            host_url=body.host_url,
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))

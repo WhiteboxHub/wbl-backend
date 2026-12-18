@@ -50,6 +50,20 @@ def _provider_is_openai(provider_name: Optional[str]) -> bool:
     return p in ("openai", "gpt")
 
 
+def _provider_is_ollama(provider_name: Optional[str]) -> bool:
+    p = (provider_name or "").strip().lower()
+    return p in ("ollama", "ollama (local)")
+
+
+def _normalize_ollama_host_url(host_url: Optional[str]) -> str:
+    url = (host_url or "").strip()
+    if not url:
+        raise ValueError("Host URL is required for Ollama (Local)")
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise ValueError("Host URL must start with http:// or https://")
+    return url
+
+
 def _keys_for_candidate_id(
     db: Session,
     candidate_id: int,
@@ -62,6 +76,13 @@ def _keys_for_candidate_id(
     )
 
 
+def _is_row_usable_for_setup(row: CandidateLlmApiKeyORM) -> bool:
+    """Return True if an API-key row is active or an Ollama row has a saved Host URL."""
+    if _provider_is_ollama(row.provider_name):
+        return bool(_row_secret(row))
+    return (getattr(row, "status", None) or "").lower() == "active"
+
+
 def ensure_default_llm_key_for_candidate(
     db: Session,
     candidate_id: int,
@@ -69,32 +90,31 @@ def ensure_default_llm_key_for_candidate(
     commit: bool = False,
 ) -> None:
     """Ensures a default key exists.
-    If the current default key is already active, keep it as default.
-    Only if the current default key is missing or invalid/inactive, switch to the first active key.
+    If the current default row is already usable, keep it as default.
+    Only if the current default row is missing or unusable, switch to the first usable row.
     """
     rows = _keys_for_candidate_id(db, candidate_id)
     if not rows or not _llm_has_column(db, "is_default"):
         return
 
     current_default = None
-    first_active_key = None
+    first_usable_key = None
 
     for r in rows:
-        st = (getattr(r, "status", None) or "").lower()
-        if st == "active" and first_active_key is None:
-            first_active_key = r
+        if _is_row_usable_for_setup(r) and first_usable_key is None:
+            first_usable_key = r
         if bool(r.is_default):
             current_default = r
 
-    # 1. If current default key exists and is ACTIVE, DO NOT SWITCH!
-    if current_default and (getattr(current_default, "status", None) or "").lower() == "active":
+    # 1. If current default key exists and is usable, DO NOT SWITCH!
+    if current_default and _is_row_usable_for_setup(current_default):
         if commit:
             db.commit()
         return
 
-    # 2. Current default is missing or NOT active — switch to first active key if available
-    if first_active_key:
-        _set_default_key_for_candidate(db, candidate_id, int(first_active_key.id))
+    # 2. Current default is missing or unusable — switch to first usable key if available
+    if first_usable_key:
+        _set_default_key_for_candidate(db, candidate_id, int(first_usable_key.id))
         if commit:
             db.commit()
         return
@@ -437,6 +457,8 @@ _PROVIDER_ALIASES: Dict[str, str] = {
     "cohere": "Cohere",
     "together": "Together",
     "perplexity": "Perplexity",
+    "ollama": "Ollama",
+    "ollama (local)": "Ollama",
 }
 
 _DEFAULT_MODEL_BY_PROVIDER: Dict[str, str] = {
@@ -448,6 +470,7 @@ _DEFAULT_MODEL_BY_PROVIDER: Dict[str, str] = {
     "Grok": "grok-2-1212",
     "DeepSeek": "deepseek-chat",
     "OpenRouter": "nvidia/nemotron-3.5-super-vl:free",
+    "Ollama": "llama3",
 }
 
 
@@ -505,11 +528,44 @@ def create_candidate_llm_key_to_db(
     db: Session,
     current_user: AuthUserORM,
     provider_name: str,
-    api_key: str,
+    api_key: Optional[str] = None,
     model_name: Optional[str] = None,
     voice_enabled: bool = False,
+    host_url: Optional[str] = None,
 ) -> int:
-    """Insert a new LLM key row with auto-detected provider & model."""
+    """Insert a new LLM key (or Ollama Host URL) row."""
+    if _provider_is_ollama(provider_name):
+        provider = "Ollama"
+        normalized_host = _normalize_ollama_host_url(host_url)
+        candidate_id = _candidate_id_for_user(db, current_user)
+        m = (model_name or "").strip() or _default_model_for_provider(provider)
+        ve = bool(voice_enabled)
+        encrypted_host = encrypt_api_key(normalized_host)
+        row_kwargs: Dict[str, Any] = {
+            "candidate_id": candidate_id,
+            "provider_name": provider,
+            "api_key": encrypted_host,
+            "model_name": m,
+        }
+        if _llm_has_column(db, "voice_enabled"):
+            row_kwargs["voice_enabled"] = ve
+        if _llm_has_column(db, "created_at"):
+            row_kwargs["created_at"] = datetime.now(timezone.utc)
+        if _llm_has_column(db, "status"):
+            row_kwargs["status"] = "inactive"
+            row_kwargs["failure_reason"] = "Live validation skipped for Ollama (Local)"
+            row_kwargs["last_validated_at"] = None
+        if _llm_has_column(db, "is_default"):
+            row_kwargs["is_default"] = False
+        row = CandidateLlmApiKeyORM(**row_kwargs)
+        db.add(row)
+        db.flush()
+        row_id = int(row.id)
+        _sync_voice_enabled_to_api_keys(db, candidate_id, provider, ve)
+        db.commit()
+        ensure_default_llm_key_for_candidate(db, candidate_id, commit=True)
+        return row_id
+
     key = (api_key or "").strip()
     if not key:
         raise ValueError("API key is required")
@@ -526,7 +582,7 @@ def create_candidate_llm_key_to_db(
     m = _enforce_openrouter_free_eval_model(provider, detected_model)
     ve = bool(voice_enabled)
     encrypted_key = encrypt_api_key(key)
-    row_kwargs: Dict[str, Any] = {
+    row_kwargs = {
         "candidate_id": candidate_id,
         "provider_name": provider,
         "api_key": encrypted_key,
@@ -560,8 +616,9 @@ def update_candidate_llm_key_to_db(
     api_key: Optional[str] = None,
     model_name: Optional[str] = None,
     voice_enabled: bool = False,
+    host_url: Optional[str] = None,
 ) -> None:
-    """Update an existing LLM key row (API key optional — keeps current when omitted)."""
+    """Update an existing LLM key row (or Ollama Host URL row)."""
     candidate_id = _candidate_id_for_user(db, current_user)
     r = (
         db.query(CandidateLlmApiKeyORM)
@@ -573,11 +630,36 @@ def update_candidate_llm_key_to_db(
     )
     if not r:
         raise LookupError("Key not found")
+
+    if _provider_is_ollama(provider_name):
+        provider = "Ollama"
+        m = (model_name or "").strip() or r.model_name or _default_model_for_provider(provider)
+        trimmed_host = (host_url or "").strip()
+        if trimmed_host:
+            normalized_host = _normalize_ollama_host_url(trimmed_host)
+            r.api_key = encrypt_api_key(normalized_host)
+        elif _provider_is_ollama(r.provider_name) and _row_secret(r):
+            pass
+        else:
+            raise ValueError("Host URL is required for Ollama (Local)")
+
+        if _llm_has_column(db, "status"):
+            r.status = "inactive"
+            r.failure_reason = "Live validation skipped for Ollama (Local)"
+            r.last_validated_at = None
+        r.provider_name = provider
+        r.model_name = m
+        if _llm_has_column(db, "voice_enabled"):
+            r.voice_enabled = bool(voice_enabled)
+        _sync_voice_enabled_to_api_keys(db, candidate_id, provider, bool(voice_enabled))
+        db.commit()
+        return
+
     key = (api_key or "").strip()
     provider = normalize_llm_provider_name(provider_name)
     m = _enforce_openrouter_free_eval_model(provider, model_name or r.model_name)
 
-    existing_secret = _row_secret(r)
+    existing_secret = None if _provider_is_ollama(r.provider_name) else _row_secret(r)
     if not existing_secret and not key:
         raise ValueError("API key is required")
 
@@ -738,17 +820,19 @@ def list_candidate_llm_keys_for_user(
     out: List[Dict[str, Any]] = []
     for r in rows:
         secret = _row_secret(r)
-        masked = mask_openai_api_key(secret) if secret else ""
         entry = getattr(r, "created_at", None)
         rid = int(r.id)
         prov_name = str(r.provider_name or "Unknown")
+        is_ollama = _provider_is_ollama(prov_name)
+        masked = "—" if is_ollama else (mask_openai_api_key(secret) if secret else "••••••••••••")
         mode = resolve_llm_key_mode(prov_name, r.model_name)
         out.append(
             {
                 "id": rid,
                 "provider_name": prov_name,
-                "masked_key": masked or "••••••••••••",
+                "masked_key": masked,
                 "api_key": None,
+                "host_url": secret if is_ollama else None,
                 "model_name": r.model_name,
                 "mode": mode,
                 "cost": mode,
@@ -808,7 +892,7 @@ def reveal_candidate_llm_key_by_id(
         )
         .first()
     )
-    if not r:
+    if not r or _provider_is_ollama(r.provider_name):
         raise LookupError("Key not found")
     secret = _row_secret(r)
     if not secret:
@@ -904,6 +988,16 @@ def validate_llm_key_batch_for_user(
         key_id = int(item.get("id", 0))
         provider = str(item.get("provider_name") or "")
         source = str(item.get("source") or "wbl").lower()
+        if _provider_is_ollama(provider):
+            results.append(
+                {
+                    "id": key_id,
+                    "source": source,
+                    "status": "inactive",
+                    "message": "Live validation skipped for Ollama (Local)",
+                }
+            )
+            continue
         raw = get_stored_key_for_validation(db, candidate_id, key_id, provider)
         if not raw:
             status, message = "inactive", "Key not found"
@@ -973,17 +1067,17 @@ def finish_setup_for_user(
 
     ensure_default_llm_key_for_candidate(db, candidate_id, commit=True)
     default_row = _default_llm_key_row(db, candidate_id)
-    
-    active_keys = [k for k in keys if k.status == "active"]
-    if not active_keys:
+
+    usable_keys = [k for k in keys if _is_row_usable_for_setup(k)]
+    if not usable_keys:
         return {
             "setup_complete": False,
             "error_code": "NO_USABLE_LLM_KEY",
             "error": "A valid and usable LLM API key is required to complete setup.",
         }
 
-    if not default_row or default_row.status != "active":
-        default_row = active_keys[0]
+    if not default_row or not _is_row_usable_for_setup(default_row):
+        default_row = usable_keys[0]
         default_row.is_default = True
         db.commit()
 
@@ -994,7 +1088,10 @@ def finish_setup_for_user(
             "error_code": "NO_USABLE_LLM_KEY",
             "error": "The selected default LLM API key has an invalid format or is empty.",
         }
-        
+
+    if _provider_is_ollama(default_row.provider_name):
+        return {"setup_complete": True}
+
     detection = provider_registry.detect_and_validate(secret, override_provider_id=default_row.provider_name)
     status = detection.get("status") or "inactive"
     message = detection.get("message") or ""
@@ -1005,9 +1102,11 @@ def finish_setup_for_user(
         db.commit()
         ensure_default_llm_key_for_candidate(db, candidate_id, commit=True)
         new_default = _default_llm_key_row(db, candidate_id)
-        if new_default and new_default.status == "active":
+        if new_default and _is_row_usable_for_setup(new_default):
             new_secret = _row_secret(new_default)
             if new_secret:
+                if _provider_is_ollama(new_default.provider_name):
+                    return {"setup_complete": True}
                 det2 = provider_registry.detect_and_validate(new_secret, override_provider_id=new_default.provider_name)
                 st2 = det2.get("status") or "inactive"
                 msg2 = det2.get("message") or ""

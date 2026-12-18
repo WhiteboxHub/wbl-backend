@@ -4398,7 +4398,8 @@ class CoderpadSaveOpenaiKeyRequest(BaseModel):
 
 class CoderpadSaveLlmKeyRequest(BaseModel):
     provider_name: str
-    api_key: str
+    api_key: Optional[str] = None
+    host_url: Optional[str] = None
     model_name: Optional[str] = None
     voice_enabled: bool = False
 
@@ -4406,6 +4407,7 @@ class CoderpadSaveLlmKeyRequest(BaseModel):
 class CoderpadUpdateLlmKeyRequest(BaseModel):
     provider_name: str
     api_key: Optional[str] = None
+    host_url: Optional[str] = None
     model_name: Optional[str] = None
     voice_enabled: bool = False
 
@@ -4415,6 +4417,7 @@ class CandidateLlmKeyListItemOut(BaseModel):
     provider_name: str
     masked_key: str
     api_key: Optional[str] = None
+    host_url: Optional[str] = None
     model_name: Optional[str] = None
     mode: str = "paid"
     cost: str = "paid"
