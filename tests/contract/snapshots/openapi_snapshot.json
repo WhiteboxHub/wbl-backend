@@ -23454,6 +23454,221 @@
         }
       }
     },
+    "/api/aiprep/browser-ollama/probe": {
+      "post": {
+        "tags": [
+          "AI Prep Tool",
+          "AI Prep Tool"
+        ],
+        "summary": "Browser Ollama Probe",
+        "operationId": "browser_ollama_probe_api_aiprep_browser_ollama_probe_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserOllamaProbe"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/aiprep/browser-ollama/heartbeat": {
+      "post": {
+        "tags": [
+          "AI Prep Tool",
+          "AI Prep Tool"
+        ],
+        "summary": "Browser Ollama Heartbeat",
+        "operationId": "browser_ollama_heartbeat_api_aiprep_browser_ollama_heartbeat_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BrowserOllamaHeartbeat"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/aiprep/browser-ollama/configuration": {
+      "get": {
+        "tags": [
+          "AI Prep Tool",
+          "AI Prep Tool"
+        ],
+        "summary": "Browser Ollama Configuration",
+        "operationId": "browser_ollama_configuration_api_aiprep_browser_ollama_configuration_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "AI Prep Tool",
+          "AI Prep Tool"
+        ],
+        "summary": "Browser Ollama Remove",
+        "operationId": "browser_ollama_remove_api_aiprep_browser_ollama_configuration_delete",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/aiprep/browser-ollama/claim": {
+      "post": {
+        "tags": [
+          "AI Prep Tool",
+          "AI Prep Tool"
+        ],
+        "summary": "Browser Ollama Claim",
+        "operationId": "browser_ollama_claim_api_aiprep_browser_ollama_claim_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/aiprep/browser-ollama/result": {
+      "post": {
+        "tags": [
+          "AI Prep Tool",
+          "AI Prep Tool"
+        ],
+        "summary": "Browser Ollama Result",
+        "operationId": "browser_ollama_result_api_aiprep_browser_ollama_result_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserOllamaResult"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/api/aiprep/llm-keys": {
       "get": {
         "tags": [
@@ -26028,6 +26243,221 @@
               }
             }
           }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/aiprep/browser-ollama/probe": {
+      "post": {
+        "tags": [
+          "AI Prep Tool Alias",
+          "AI Prep Tool"
+        ],
+        "summary": "Browser Ollama Probe",
+        "operationId": "browser_ollama_probe_aiprep_browser_ollama_probe_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserOllamaProbe"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/aiprep/browser-ollama/heartbeat": {
+      "post": {
+        "tags": [
+          "AI Prep Tool Alias",
+          "AI Prep Tool"
+        ],
+        "summary": "Browser Ollama Heartbeat",
+        "operationId": "browser_ollama_heartbeat_aiprep_browser_ollama_heartbeat_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BrowserOllamaHeartbeat"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/aiprep/browser-ollama/configuration": {
+      "get": {
+        "tags": [
+          "AI Prep Tool Alias",
+          "AI Prep Tool"
+        ],
+        "summary": "Browser Ollama Configuration",
+        "operationId": "browser_ollama_configuration_aiprep_browser_ollama_configuration_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "AI Prep Tool Alias",
+          "AI Prep Tool"
+        ],
+        "summary": "Browser Ollama Remove",
+        "operationId": "browser_ollama_remove_aiprep_browser_ollama_configuration_delete",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/aiprep/browser-ollama/claim": {
+      "post": {
+        "tags": [
+          "AI Prep Tool Alias",
+          "AI Prep Tool"
+        ],
+        "summary": "Browser Ollama Claim",
+        "operationId": "browser_ollama_claim_aiprep_browser_ollama_claim_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/aiprep/browser-ollama/result": {
+      "post": {
+        "tags": [
+          "AI Prep Tool Alias",
+          "AI Prep Tool"
+        ],
+        "summary": "Browser Ollama Result",
+        "operationId": "browser_ollama_result_aiprep_browser_ollama_result_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserOllamaResult"
+              }
+            }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -32941,6 +33371,83 @@
         },
         "type": "object",
         "title": "Body_upload_resume_file_api_setup_resume_post"
+      },
+      "BrowserOllamaHeartbeat": {
+        "properties": {
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "lease": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease"
+          }
+        },
+        "type": "object",
+        "title": "BrowserOllamaHeartbeat"
+      },
+      "BrowserOllamaProbe": {
+        "properties": {
+          "model": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Model"
+          }
+        },
+        "type": "object",
+        "required": [
+          "model"
+        ],
+        "title": "BrowserOllamaProbe"
+      },
+      "BrowserOllamaResult": {
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "maxLength": 32,
+            "minLength": 32,
+            "title": "Job Id"
+          },
+          "lease": {
+            "type": "string",
+            "maxLength": 32,
+            "minLength": 32,
+            "title": "Lease"
+          },
+          "result": {
+            "type": "string",
+            "maxLength": 2097152,
+            "minLength": 1,
+            "title": "Result"
+          },
+          "error": {
+            "type": "boolean",
+            "title": "Error",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "job_id",
+          "lease",
+          "result"
+        ],
+        "title": "BrowserOllamaResult"
       },
       "CampaignEmailCreate": {
         "properties": {
