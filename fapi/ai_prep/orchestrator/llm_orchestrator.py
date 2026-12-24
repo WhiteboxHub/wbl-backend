@@ -284,11 +284,25 @@ async def run_evaluation(
                               ("video_eval", video_prompt if is_video_mode else None)):
             if prompt:
                 schema = prompt.get("json_schema")
-                limit = 4096 if schema else eval_max_tokens
+                # Structured local evaluations can need more than 4K output tokens.
+                # Retry once with a larger bounded budget when Ollama explicitly reports truncation.
+                limit = 8192 if schema else eval_max_tokens
                 try:
-                    raw = await bridge.infer(
-                        candidate_id, model, prompt["system_prompt"], prompt["user_prompt"],
-                        limit, 720.0, json_schema=schema)
+                    try:
+                        raw = await bridge.infer(
+                            candidate_id, model, prompt["system_prompt"], prompt["user_prompt"],
+                            limit, 720.0, json_schema=schema)
+                    except RuntimeError as first_error:
+                        if "reached its token limit" not in str(first_error).lower() or limit >= 12288:
+                            raise
+                        retry_limit = 12288
+                        logger.warning(
+                            "[LLMOrchestrator] Retrying truncated local evaluation: call=%s max_tokens=%d",
+                            label, retry_limit,
+                        )
+                        raw = await bridge.infer(
+                            candidate_id, model, prompt["system_prompt"], prompt["user_prompt"],
+                            retry_limit, 720.0, json_schema=schema)
                     if schema:
                         import json
                         from jsonschema import validate
