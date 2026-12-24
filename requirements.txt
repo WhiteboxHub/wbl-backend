@@ -42,13 +42,14 @@ pytest-mock
 pre-commit
 
 #audio engine requirements
-faster-whisper>=1.0.0
+faster-whisper>=1.2.1,<2.0
+# faster-whisper 1.2.x currently uses PyAV's metadata_errors argument; keep PyAV on the compatible 12.x API.
+av==12.3.0
+imageio-ffmpeg>=0.5.1
 librosa>=0.10.0
 soundfile>=0.12.0
 numpy>=1.24.0
 scipy>=1.11.0
-av>=11.0.0
-
 # Error monitoring & logging
 sentry-sdk==2.19.2
 jsonschema>=4.23,<5
