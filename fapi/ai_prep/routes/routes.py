@@ -2,6 +2,7 @@
 Delegates business logic to fapi.ai_prep.utils.aiprep_utils following WBL Backend architecture.
 """
 import logging
+import asyncio
 from typing import Optional, Union, Dict, Any
 from fastapi import (
     APIRouter,
@@ -54,6 +55,120 @@ from fapi.ai_prep.utils import aiprep_utils
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["AI Prep Tool"])
+
+# Browser Ollama readiness uses synthetic prompts only. Assessment report
+# persistence remains disabled until local/untrusted provenance is supported.
+from pydantic import BaseModel, Field
+from fapi.ai_prep.clients import ollama_browser_bridge as browser_bridge
+from fapi.utils.coderpad_openai_key import _candidate_id_for_user
+
+
+class BrowserOllamaProbe(BaseModel):
+    model: str = Field(min_length=1, max_length=128)
+
+
+class BrowserOllamaHeartbeat(BaseModel):
+    job_id: Optional[str] = None
+    lease: Optional[str] = None
+
+
+class BrowserOllamaResult(BaseModel):
+    job_id: str = Field(min_length=32, max_length=32)
+    lease: str = Field(min_length=32, max_length=32)
+    result: str = Field(min_length=1, max_length=2 * 1024 * 1024)
+    error: bool = False
+
+
+def _browser_candidate(db, user):
+    try:
+        return _candidate_id_for_user(db, user)
+    except LookupError as exc:
+        raise HTTPException(status_code=403, detail="Candidate profile required.") from exc
+
+
+@router.post("/browser-ollama/probe")
+async def browser_ollama_probe(
+    payload: BrowserOllamaProbe,
+    current_user: AuthUserORM = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    candidate_id = _browser_candidate(db, current_user)
+    try:
+        await browser_bridge.validate_browser_ollama(candidate_id, payload.model)
+        await asyncio.to_thread(browser_bridge.register, candidate_id, payload.model)
+        from fapi.core.cache import invalidate_cache
+        invalidate_cache("aiprep")
+        return {"status": "valid", "model": payload.model, "assessment_ready": True,
+                "message": "Browser inference verified for local development assessments."}
+    except Exception as exc:
+        logger.warning("Browser Ollama probe failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Local Ollama inference unavailable. Check browser connection and model.") from exc
+
+
+@router.post("/browser-ollama/heartbeat")
+def browser_ollama_heartbeat(
+    payload: Optional[BrowserOllamaHeartbeat] = Body(default=None),
+    current_user: AuthUserORM = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        return {"model": browser_bridge.heartbeat(_browser_candidate(db, current_user), payload.job_id if payload else None, payload.lease if payload else None)}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Browser inference bridge unavailable.") from exc
+
+
+@router.get("/browser-ollama/configuration")
+def browser_ollama_configuration(
+    current_user: AuthUserORM = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not browser_bridge.enabled():
+        return {"enabled": False, "model": None, "ready": False}
+    candidate_id = _browser_candidate(db, current_user)
+    model = browser_bridge.configured_model(candidate_id)
+    return {"enabled": True, "model": model, "ready": bool(model and browser_bridge.ready(candidate_id, model))}
+
+
+@router.delete("/browser-ollama/configuration")
+def browser_ollama_remove(
+    current_user: AuthUserORM = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    browser_bridge.clear_configuration(_browser_candidate(db, current_user))
+    from fapi.core.cache import invalidate_cache
+    invalidate_cache("aiprep")
+    return {"removed": True}
+
+
+@router.post("/browser-ollama/claim")
+def browser_ollama_claim(
+    current_user: AuthUserORM = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    candidate_id = _browser_candidate(db, current_user)
+    try:
+        return {"job": browser_bridge.claim(candidate_id)}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Browser inference bridge unavailable.") from exc
+
+
+@router.post("/browser-ollama/result")
+def browser_ollama_result(
+    payload: BrowserOllamaResult,
+    current_user: AuthUserORM = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    candidate_id = _browser_candidate(db, current_user)
+    try:
+        accepted = browser_bridge.submit(candidate_id, payload.job_id, payload.lease, payload.result, payload.error)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid inference result.") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Browser inference bridge unavailable.") from exc
+    if not accepted:
+        raise HTTPException(status_code=409, detail="Job expired or lease invalid.")
+    return {"accepted": True}
+
 
 
 # ===========================================================================

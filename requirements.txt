@@ -51,3 +51,4 @@ av>=11.0.0
 
 # Error monitoring & logging
 sentry-sdk==2.19.2
+jsonschema>=4.23,<5
