@@ -4,10 +4,30 @@ AIPrep Configuration Settings
 Zero hardcoded values. All configuration values are loaded via environment variables / settings.
 """
 import os
+import shutil
 from typing import Optional, Any
 from pydantic_settings import BaseSettings
 from pydantic import Field
 
+
+def _resolve_ffmpeg_path() -> str:
+    """Use an explicitly configured FFmpeg, PATH, or the bundled imageio-ffmpeg binary."""
+    configured = os.getenv("FFMPEG_PATH", "").strip()
+    if configured:
+        if os.path.isfile(configured) or shutil.which(configured):
+            return configured
+    else:
+        discovered = shutil.which("ffmpeg")
+        if discovered:
+            return discovered
+    try:
+        import imageio_ffmpeg
+        bundled = imageio_ffmpeg.get_ffmpeg_exe()
+        if bundled and os.path.isfile(bundled):
+            return bundled
+    except Exception:
+        pass
+    return configured or "ffmpeg"
 
 class AiPrepSettings(BaseSettings):
     """Configuration settings for AIPrep media pipeline, YouTube client, and orchestrators."""
@@ -49,7 +69,7 @@ class AiPrepSettings(BaseSettings):
 
     # Audio & Video Processing (FFmpeg & DSP)
     FFMPEG_PATH: str = Field(
-        default_factory=lambda: os.getenv("FFMPEG_PATH", "ffmpeg"),
+        default_factory=_resolve_ffmpeg_path,
         description="Path or binary name for ffmpeg executable",
     )
     AUDIO_SAMPLE_RATE: int = Field(

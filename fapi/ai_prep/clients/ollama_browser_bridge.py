@@ -1,4 +1,4 @@
-"""Development-only browser inference exchange with transactional MySQL state."""
+"""Browser-hosted local inference exchange with transactional MySQL state."""
 import asyncio
 import json
 import logging
@@ -40,13 +40,24 @@ _state = _mysql_state
 
 
 def enabled():
-    return (os.getenv("APP_ENV", "").strip().lower() in ("local", "development", "dev")
-            and os.getenv("ENABLE_BROWSER_OLLAMA", "").strip().lower() in ("1", "true"))
+    app_env = os.getenv("APP_ENV", "").strip().lower()
+    feature_enabled = (
+        os.getenv("ENABLE_BROWSER_OLLAMA", "").strip().lower()
+        in ("1", "true")
+    )
+    allowed_environments = {
+        "local",
+        "development",
+        "dev",
+        "production",
+        "prod",
+    }
+    return app_env in allowed_environments and feature_enabled
 
 
 def _require_enabled():
     if not enabled():
-        raise RuntimeError("Local browser inference is disabled outside development.")
+        raise RuntimeError("Browser Ollama inference is disabled. Check APP_ENV and ENABLE_BROWSER_OLLAMA.")
 
 
 def _prune():
