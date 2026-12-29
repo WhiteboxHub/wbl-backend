@@ -16,13 +16,19 @@ Architecture rule:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from fapi.ai_prep import crud
 from fapi.ai_prep.clients.llm_client import call_llm, is_openrouter_free_config
 from fapi.ai_prep.core.assessment_engine.engine import AssessmentEngine
 from fapi.ai_prep.core.llm_evaluation import EvalEngine
+from fapi.ai_prep.core.llm_evaluation.telemetry_classifier import (
+    merge_audio_evaluation,
+    merge_video_evaluation,
+)
 from fapi.ai_prep.core.scores_engine import ScoresEngine
 
 if TYPE_CHECKING:
@@ -167,12 +173,104 @@ def _prepare_prompts(
     return transcript_prompt, audio_prompt, video_prompt
 
 
+def _extract_question_transcripts(
+    questions: Optional[List[Dict[str, Any]]],
+    transcript_text: str,
+) -> Dict[str, str]:
+    """
+    Extracts per-question transcripts keyed by str(question_id) from either:
+      1. Individual question dicts (q['transcript']), or
+      2. '[Question N: ...]' tagged blocks inside transcript_text.
+    """
+    mapping: Dict[str, str] = {}
+    if not questions:
+        return mapping
+
+    index_to_qid: Dict[int, str] = {}
+    for idx, q in enumerate(questions, start=1):
+        if not isinstance(q, dict):
+            continue
+        q_id = q.get("id")
+        if q_id is None:
+            q_id = q.get("question_id")
+        if q_id is None:
+            q_id = idx
+        qid_str = str(q_id)
+        index_to_qid[idx] = qid_str
+        q_tr = q.get("transcript")
+        if isinstance(q_tr, str) and q_tr.strip():
+            mapping[qid_str] = q_tr.strip()
+
+    if transcript_text and "[Question " in transcript_text:
+        pattern = re.compile(r"\[Question\s+(\d+):[^\]]*\]\s*(.*?)(?=\[Question\s+\d+:|\Z)", re.DOTALL)
+        for match in pattern.finditer(transcript_text):
+            q_num = int(match.group(1))
+            qid_str = index_to_qid.get(q_num)
+            if not qid_str or qid_str in mapping:
+                continue
+            body = match.group(2).strip()
+            if body == "[No response or skipped by candidate]":
+                body = ""
+            mapping[qid_str] = body
+
+    return mapping
+
+
+def _inject_technical_transcripts(
+    transcript_eval: Dict[str, Any],
+    question_transcripts: Optional[Dict[str, str]],
+) -> None:
+    """Attaches per-question transcripts by question_id when omitted by the LLM."""
+    if not isinstance(transcript_eval, dict) or not question_transcripts:
+        return
+    tech = transcript_eval.get("technical_evaluation")
+    if not isinstance(tech, dict):
+        return
+    q_evals = tech.get("question_evaluations")
+    if not isinstance(q_evals, list):
+        return
+    for q_eval in q_evals:
+        if not isinstance(q_eval, dict):
+            continue
+        if not str(q_eval.get("transcript") or "").strip():
+            qid = q_eval.get("question_id")
+            if qid is not None and str(qid) in question_transcripts:
+                q_eval["transcript"] = question_transcripts[str(qid)]
+            elif "transcript" not in q_eval:
+                q_eval["transcript"] = ""
+
+
+def _merge_and_validate_telemetry(
+    call_label: str,
+    raw_text: str,
+    deterministic: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Parses raw LLM prose JSON and merges it with Python's deterministic
+    telemetry classification before validating against ScoresEngine.
+    """
+    if not deterministic:
+        return _validate_response(call_label, raw_text)
+
+    parsed = ScoresEngine().validate_and_parse(raw_text).get("parsed_report") or {}
+    if call_label == "audio_eval":
+        merged = merge_audio_evaluation(deterministic, parsed)
+        return _validate_response(call_label, json.dumps({"audio_evaluation": merged}))
+    if call_label == "video_eval":
+        merged = merge_video_evaluation(deterministic, parsed)
+        return _validate_response(call_label, json.dumps({"video_evaluation": merged}))
+    return _validate_response(call_label, raw_text)
+
+
 def _assemble_evaluation_results(
     results_map: Dict[str, Any],
     can_eval_audio: bool,
     audio_telemetry: Dict[str, Any],
     is_video_mode: bool,
     eval_engine: Any,
+    audio_deterministic: Optional[Dict[str, Any]] = None,
+    video_deterministic: Optional[Dict[str, Any]] = None,
+    question_transcripts: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Validates raw LLM responses and falls back cleanly for partial telemetry failures."""
     # 1. Transcript evaluation (primary required component)
@@ -180,13 +278,14 @@ def _assemble_evaluation_results(
     if isinstance(transcript_res, Exception):
         raise transcript_res
     transcript_eval = _validate_response("transcript_eval", transcript_res)
+    _inject_technical_transcripts(transcript_eval, question_transcripts)
 
     # 2. Audio evaluation (graceful fallback if LLM call or validation failed)
     audio_res = results_map.get("audio_eval")
     audio_eval = None
     if can_eval_audio and audio_res and not isinstance(audio_res, Exception):
         try:
-            audio_eval = _validate_response("audio_eval", audio_res)
+            audio_eval = _merge_and_validate_telemetry("audio_eval", audio_res, audio_deterministic)
         except Exception as err:
             logger.warning("[LLMOrchestrator] Audio eval validation failed: %s. Using fallback.", err)
 
@@ -210,7 +309,7 @@ def _assemble_evaluation_results(
         video_res = results_map.get("video_eval")
         if video_res and not isinstance(video_res, Exception):
             try:
-                video_eval = _validate_response("video_eval", video_res)
+                video_eval = _merge_and_validate_telemetry("video_eval", video_res, video_deterministic)
             except Exception as err:
                 logger.warning("[LLMOrchestrator] Video eval validation failed: %s. Setting to None.", err)
 
@@ -369,6 +468,7 @@ async def run_evaluation(
         raw_results = await asyncio.gather(*coroutines, return_exceptions=True)
         results_map = dict(zip(call_labels, raw_results))
 
+    question_transcripts = _extract_question_transcripts(questions, transcript_text)
     logger.info("[LLMOrchestrator] Validating LLM responses for candidate=%d...", candidate_id)
     return _assemble_evaluation_results(
         results_map=results_map,
@@ -376,4 +476,7 @@ async def run_evaluation(
         audio_telemetry=audio_telemetry,
         is_video_mode=is_video_mode,
         eval_engine=eval_engine,
+        audio_deterministic=audio_prompt.get("deterministic_classification") if audio_prompt else None,
+        video_deterministic=video_prompt.get("deterministic_classification") if video_prompt else None,
+        question_transcripts=question_transcripts,
     )
