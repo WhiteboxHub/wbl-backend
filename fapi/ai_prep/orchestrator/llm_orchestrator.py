@@ -190,7 +190,11 @@ def _extract_question_transcripts(
     for idx, q in enumerate(questions, start=1):
         if not isinstance(q, dict):
             continue
-        q_id = q.get("id") or q.get("question_id") or idx
+        q_id = q.get("id")
+        if q_id is None:
+            q_id = q.get("question_id")
+        if q_id is None:
+            q_id = idx
         qid_str = str(q_id)
         index_to_qid[idx] = qid_str
         q_tr = q.get("transcript")

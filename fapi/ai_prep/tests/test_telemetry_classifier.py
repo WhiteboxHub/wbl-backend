@@ -133,18 +133,21 @@ def test_technical_transcript_extraction_and_injection():
     )
 
     questions = [
+        {"id": 0, "question_text": "Zero ID question.", "transcript": "Zero ID answer."},
         {"id": 101, "question_text": "Explain Python GIL.", "transcript": "The GIL is a mutex."},
         {"id": 102, "question_text": "What is SQL indexing?"},
         {"id": 103, "question_text": "What is Redis?"},
     ]
     full_text = (
-        "[Question 1: Explain Python GIL.]\nThe GIL is a mutex.\n\n"
-        "[Question 2: What is SQL indexing?]\nB-trees speed up lookups.\n\n"
-        "[Question 3: What is Redis?]\n[No response or skipped by candidate]"
+        "[Question 1: Zero ID question.]\nZero ID answer.\n\n"
+        "[Question 2: Explain Python GIL.]\nThe GIL is a mutex.\n\n"
+        "[Question 3: What is SQL indexing?]\nB-trees speed up lookups.\n\n"
+        "[Question 4: What is Redis?]\n[No response or skipped by candidate]"
     )
 
     mapping = _extract_question_transcripts(questions, full_text)
     assert mapping == {
+        "0": "Zero ID answer.",
         "101": "The GIL is a mutex.",
         "102": "B-trees speed up lookups.",
         "103": "",
@@ -153,6 +156,7 @@ def test_technical_transcript_extraction_and_injection():
     payload = {
         "technical_evaluation": {
             "question_evaluations": [
+                {"question_id": 0, "rating": "GOOD"},
                 {"question_id": 101, "rating": "GOOD"},
                 {"question_id": 102, "rating": "EXCELLENT"},
                 {"question_id": 103, "rating": "POOR"},
@@ -161,6 +165,7 @@ def test_technical_transcript_extraction_and_injection():
     }
     _inject_technical_transcripts(payload, mapping)
     q_evals = payload["technical_evaluation"]["question_evaluations"]
-    assert q_evals[0]["transcript"] == "The GIL is a mutex."
-    assert q_evals[1]["transcript"] == "B-trees speed up lookups."
-    assert q_evals[2]["transcript"] == ""
+    assert q_evals[0]["transcript"] == "Zero ID answer."
+    assert q_evals[1]["transcript"] == "The GIL is a mutex."
+    assert q_evals[2]["transcript"] == "B-trees speed up lookups."
+    assert q_evals[3]["transcript"] == ""
