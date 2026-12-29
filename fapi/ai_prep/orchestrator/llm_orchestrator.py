@@ -399,7 +399,17 @@ async def run_evaluation(
                         raise RuntimeError(f"Local transcript evaluation failed: {type(exc).__name__}: {str(exc)[:500]}") from exc
                     logger.warning("Local optional evaluation failed: %s: %s", label, type(exc).__name__)
                     results_map[label] = exc
-        result = _assemble_evaluation_results(results_map, can_eval_audio, audio_telemetry, is_video_mode, eval_engine)
+        question_transcripts = _extract_question_transcripts(questions, transcript_text)
+        result = _assemble_evaluation_results(
+            results_map=results_map,
+            can_eval_audio=can_eval_audio,
+            audio_telemetry=audio_telemetry,
+            is_video_mode=is_video_mode,
+            eval_engine=eval_engine,
+            audio_deterministic=audio_prompt.get("deterministic_classification") if audio_prompt else None,
+            video_deterministic=video_prompt.get("deterministic_classification") if video_prompt else None,
+            question_transcripts=question_transcripts,
+        )
         result["transcript_evaluation"]["evaluation_source"] = "browser_ollama_unverified"
         result["transcript_evaluation"]["evaluation_model"] = model
         return result
