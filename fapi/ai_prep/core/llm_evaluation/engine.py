@@ -11,6 +11,10 @@ from fapi.ai_prep.core.llm_evaluation.prompts import (
     intro_prompt,
     video_prompt,
 )
+from fapi.ai_prep.core.llm_evaluation.telemetry_classifier import (
+    classify_audio_telemetry,
+    classify_video_telemetry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -89,12 +93,14 @@ class EvalEngine:
             )
 
         if isinstance(timeline_source, dict):
-            timeline_formatted = json.dumps(timeline_source, indent=2)
+            trimmed = self._trim_resume_for_eval(timeline_source)
+            timeline_formatted = json.dumps(trimmed, separators=(",", ":"))
         elif isinstance(timeline_source, str):
             try:
                 parsed_res = json.loads(timeline_source)
                 if isinstance(parsed_res, dict):
-                    timeline_formatted = json.dumps(parsed_res, indent=2)
+                    trimmed = self._trim_resume_for_eval(parsed_res)
+                    timeline_formatted = json.dumps(trimmed, separators=(",", ":"))
                 else:
                     timeline_formatted = timeline_source
             except Exception:
@@ -171,11 +177,23 @@ class EvalEngine:
             "response_format": "json_object",
         }
 
-    def build_audio_prompt(self, audio_telemetry: Dict[str, Any]) -> Dict[str, str]:
+    def build_audio_prompt(self, audio_telemetry: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Builds and formats the system and user prompts for universal audio delivery evaluation.
+        Builds and formats the system and user prompts for universal audio delivery evaluation,
+        pre-computing deterministic factor statuses and overall_readiness in Python.
         """
         sanitized = self._sanitize_audio_telemetry(audio_telemetry or {})
+        deterministic = classify_audio_telemetry(sanitized)
+        summary = deterministic["summary"]
+        factors = deterministic["factors"]
+        precomputed_lines = [
+            f"- overall_readiness: {summary['overall_readiness']}",
+            f"- confidence_in_reading: {summary['confidence_in_reading']}",
+        ] + [
+            f"- {k}: status={v['status']}, reliability={v['reliability']}"
+            for k, v in factors.items()
+        ]
+
         user_prompt = audio_prompt.USER_PROMPT_TEMPLATE.format(
             speaking_pace_wpm=sanitized["speaking_pace_wpm"],
             avg_volume_db=sanitized["avg_volume_db"],
@@ -186,12 +204,14 @@ class EvalEngine:
             speaking_duration_seconds=sanitized["speaking_duration_seconds"],
             background_noise_level=sanitized["background_noise_level"],
             clipping_detected=sanitized["clipping_detected"],
+            precomputed_summary="\n".join(precomputed_lines),
         )
 
         return {
             "system_prompt": audio_prompt.SYSTEM_PROMPT,
             "user_prompt": user_prompt,
             "response_format": "json_object",
+            "deterministic_classification": deterministic,
         }
 
     @staticmethod
@@ -337,24 +357,70 @@ class EvalEngine:
             }
         }
 
-    def build_video_prompt(self, video_telemetry: Dict[str, Any]) -> Dict[str, str]:
+    def build_video_prompt(self, video_telemetry: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Builds and formats the system and user prompts for universal video composure evaluation.
+        Builds and formats the system and user prompts for universal video composure evaluation,
+        pre-computing deterministic factor statuses and reliability levels in Python.
         """
         sanitized = self._sanitize_video_telemetry(video_telemetry or {})
+        deterministic = classify_video_telemetry(sanitized)
+        summary = deterministic["summary"]
+        factors = deterministic["factors"]
+        precomputed_lines = [
+            f"- confidence_in_reading: {summary['confidence_in_reading']}",
+        ] + [
+            f"- {k}: status={v['status']}, reliability={v['reliability']}"
+            for k, v in factors.items()
+        ]
+
         user_prompt = video_prompt.USER_PROMPT_TEMPLATE.format(
             face_visibility_pct=sanitized["face_visibility_pct"],
             eye_contact_pct=sanitized["eye_contact_pct"],
             screen_attention_pct=sanitized["screen_attention_pct"],
             distraction_level_pct=sanitized["distraction_level_pct"],
             stress_level=sanitized["stress_level"],
+            precomputed_summary="\n".join(precomputed_lines),
         )
 
         return {
             "system_prompt": video_prompt.SYSTEM_PROMPT,
             "user_prompt": user_prompt,
             "response_format": "json_object",
+            "deterministic_classification": deterministic,
         }
+
+    @staticmethod
+    def _trim_resume_for_eval(resume_obj: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Strips non-evaluation fields (contact info, URLs, location, EEO/legal custom_fields)
+        from resume_json before prompt injection to reduce dynamic input tokens without
+        losing career timeline, role, project, or skill signals.
+        """
+        trimmed = {}
+        for key, val in resume_obj.items():
+            if key == "custom_fields":
+                continue
+            if key == "basics" and isinstance(val, dict):
+                basics_keep = {
+                    k: v for k, v in val.items()
+                    if k not in ("image", "email", "phone", "url", "location", "profiles")
+                }
+                if basics_keep:
+                    trimmed["basics"] = basics_keep
+            elif key in ("work", "education", "projects") and isinstance(val, list):
+                cleaned_items = []
+                for item in val:
+                    if isinstance(item, dict):
+                        cleaned_items.append({
+                            k: v for k, v in item.items()
+                            if k not in ("url", "courses", "score")
+                        })
+                    else:
+                        cleaned_items.append(item)
+                trimmed[key] = cleaned_items
+            else:
+                trimmed[key] = val
+        return trimmed
 
     def _sanitize_audio_telemetry(self, raw_audio: Dict[str, Any]) -> Dict[str, Any]:
         """
